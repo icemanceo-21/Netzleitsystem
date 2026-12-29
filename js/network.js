@@ -85,7 +85,7 @@ function buildBranches() {
 
 export const BRANCHES = buildBranches();
 
-export const NET = { sbase: SBASE, buses: BUSES, branches: BRANCHES, units: UNITS };
+
 
 export const busById = Object.fromEntries(BUSES.map(b => [b.id, b]));
 export const branchById = Object.fromEntries(BRANCHES.map(b => [b.id, b]));
@@ -97,19 +97,34 @@ export function branchName(br) {
   return `${br.id} ${a} – ${b}${br.sys ? ' Sys. ' + br.sys : ''}`;
 }
 
-// Ausgangsschaltzustand: alles eingeschaltet, alle Einheiten im Fahrplanbetrieb
-export function initialTopology() {
-  const cb = {}, unit = {};
-  for (const b of BRANCHES) cb[b.id] = { from: true, to: true };
-  for (const u of UNITS) unit[u.id] = { on: true, mode: 'auto', setpoint: 0 };
-  return { cb, unit };
+// Schaltfelder je Station. Jede Station hat eine Doppelsammelschiene (SS1, SS2) mit Kupplung.
+// Geräte je Feld: Q1/Q2 Sammelschienentrenner, Q0 Leistungsschalter,
+// bei Leitungsfeldern zusätzlich Q9 Abgangstrenner und Q8 Erdungstrenner.
+function buildBays() {
+  const bays = [], count = {};
+  const next = st => { count[st] = (count[st] || 0) + 1; return count[st] % 2 === 1 ? 1 : 2; };
+  for (const br of BRANCHES) for (const end of ['from', 'to']) {
+    bays.push({ id: `${br.id}:${end}`, station: br[end], kind: br.kind, ref: br.id, end, bar: next(br[end]) });
+  }
+  for (const u of UNITS) bays.push({ id: 'U:' + u.id, station: u.bus, kind: 'unit', ref: u.id, bar: next(u.bus) });
+  for (const b of BUSES) for (const n of [1, 2]) {
+    bays.push({ id: `LD:${b.id}:${n}`, station: b.id, kind: 'load', ref: b.id, n, share: 0.5, bar: n });
+  }
+  for (const b of BUSES) bays.push({ id: 'K:' + b.id, station: b.id, kind: 'coupler', ref: b.id, bar: 0 });
+  return bays;
 }
 
-export function cloneTopology(t) {
-  const cb = {}, unit = {};
-  for (const k in t.cb) cb[k] = { ...t.cb[k] };
-  for (const k in t.unit) unit[k] = { ...t.unit[k] };
-  return { cb, unit };
+export const BAYS = buildBays();
+export const bayById = Object.fromEntries(BAYS.map(b => [b.id, b]));
+export const baysOf = Object.fromEntries(BUSES.map(b => [b.id, BAYS.filter(x => x.station === b.id)]));
+
+export function bayName(bay) {
+  if (bay.kind === 'line' || bay.kind === 'trafo') return `Feld ${branchName(branchById[bay.ref])}`;
+  if (bay.kind === 'unit') return `Feld ${unitById[bay.ref].name}`;
+  if (bay.kind === 'load') return `Feld Umspanner ${bay.n} (Netzlast)`;
+  return 'Kupplung';
 }
 
 export const LOAD_PF_TAN = 0.22; // Q/P der Lasten (cos phi ca. 0,98)
+
+export const NET = { sbase: SBASE, buses: BUSES, branches: BRANCHES, units: UNITS, bays: BAYS };

@@ -1,6 +1,8 @@
 // Bedienoberfläche des Leitstands.
 
 import { NET, busById, branchById, unitById, branchName } from './network.js';
+import { unitOn, bayBars, couplerClosed } from './topology.js';
+import { stationSvg } from './station.js';
 import { Scada, SELECT_TIMEOUT_S } from './scada.js';
 import { describeAction } from './switching.js';
 import { isViolation } from './security.js';
@@ -8,7 +10,7 @@ import { Diagram } from './diagram.js';
 import { lineChart } from './charts.js';
 
 const scada = new Scada();
-const ui = { tab: 'netz', sel: null, pointerDown: false, logFilter: 'alle', toast: null, chartKey: '' };
+const ui = { tab: 'netz', station: 'MST', sel: null, pointerDown: false, logFilter: 'alle', toast: null, chartKey: '' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const fmt = (v, d = 0) => Number(v).toLocaleString('de-DE', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -97,15 +99,24 @@ function bar(v) {
 }
 
 function sideBranch(id) {
-  const br = branchById[id], r = scada.snap.branches[id], cb = scada.snap.topo.cb[id];
+  const br = branchById[id], r = scada.snap.branches[id], topo = scada.snap.topo;
   const locked = scada.lockout.has(id);
   const ca = scada.n1.find(c => c.outage === id);
+  const sa = topo.bays[id + ':from'], sb = topo.bays[id + ':to'];
+  const earthed = sa.q8 || sb.q8;
+  const isolated = br.kind === 'line' && sa.q9 === false && sb.q9 === false;
   const status = locked ? '<span class="pill crit">Ausgelöst, Wiedereinschaltung gesperrt</span>'
-    : r.inService ? '<span class="pill ok">In Betrieb</span>' : '<span class="pill off">Außer Betrieb</span>';
+    : r.inService ? '<span class="pill ok">In Betrieb</span>'
+      : isolated && sa.q8 && sb.q8 ? '<span class="pill warnp">Freigeschaltet und beidseitig geerdet</span>'
+        : earthed ? '<span class="pill warnp">Außer Betrieb, einseitig geerdet</span>'
+          : isolated ? '<span class="pill off">Freigeschaltet, nicht geerdet</span>' : '<span class="pill off">Außer Betrieb</span>';
   const field = end => {
-    const st = busById[br[end]].name, on = cb[end];
-    return `<div class="field"><div><b>Feld ${esc(st)}</b><span class="sw ${on ? 'on' : 'offs'}">${on ? 'EIN' : 'AUS'}</span></div>
-      <button class="btn" data-act="cb" data-id="${id}" data-end="${end}">${on ? 'Ausschalten' : 'Einschalten'}</button></div>`;
+    const bay = id + ':' + end, st = busById[br[end]], s = topo.bays[bay];
+    const extra = br.kind === 'line' ? `, Q9 ${s.q9 ? 'EIN' : 'AUS'}${s.q8 ? ', geerdet' : ''}` : '';
+    return `<div class="field"><div><b>Feld ${esc(st.name)}</b><span class="sw ${s.q0 ? 'on' : 'offs'}">Q0 ${s.q0 ? 'EIN' : 'AUS'}</span>
+      <span class="muted">an ${bayBars(topo, bay)}${extra}</span>
+      <button class="link" data-act="station" data-id="${st.id}">Stationsbild ${esc(st.name)}</button></div>
+      <button class="btn" data-act="sw" data-bay="${bay}" data-dev="q0">Q0 ${s.q0 ? 'ausschalten' : 'einschalten'}</button></div>`;
   };
   return `<h2>${esc(branchName(br))}</h2>
     <p class="sub">${br.kind === 'trafo' ? 'Kuppeltransformator 380/220 kV' : br.vn + '-kV-Freileitung, ' + br.km + ' km'}, Grenzleistung ${fmt(br.rate)} MVA</p>
@@ -116,30 +127,35 @@ function sideBranch(id) {
       <tr><th>${esc(busById[br.to].name)}</th><td>${fmt(r.pTo)} MW</td><td>${fmt(r.qTo)} Mvar</td></tr>
       <tr><th>Verluste</th><td>${fmt(r.pFrom + r.pTo, 1)} MW</td><td></td></tr>
     </table>
-    <h3>Leistungsschalter</h3>${field('from')}${field('to')}
+    <h3>Schaltfelder</h3>${field('from')}${field('to')}
+    <p class="note">Trenner und Erdungstrenner werden im Stationsbild geschaltet.</p>
     ${locked ? '<p class="note crit">Schutzauslösung in der Alarmliste quittieren, dann ist das Einschalten freigegeben.</p>' : ''}
     ${ca ? `<h3>Ausfall dieses Zweigs</h3><p class="note ${isViolation(ca) ? 'warn' : ''}">${ca.lostLoad > 1 ? fmt(ca.lostLoad) + ' MW Last unversorgt. ' : ''}Höchste Auslastung danach: ${fmt(ca.maxLoading)} % auf ${esc(branchName(branchById[ca.worstBranch]))}.</p>` : ''}`;
 }
 
 function sideBus(id) {
-  const b = busById[id], r = scada.snap.buses[id], s = scada.snap;
+  const b = busById[id], s = scada.snap, view = s.st[id], topo = s.topo;
   const brs = NET.branches.filter(x => x.from === id || x.to === id);
   const units = NET.units.filter(u => u.bus === id);
+  const lost = s.load[id] - s.served[id];
+  const barRow = n => { const r = view.bars[n]; return `<tr><th>SS${n}</th><td>${r.energized ? fmt(r.v * b.vn, 1) + ' kV' : 'spannungslos'}</td><td>${r.energized ? fmt(r.ang * 180 / Math.PI, 1) + '°' : ''}</td></tr>`; };
+  const ca = scada.n1.filter(c => c.kind === 'bar' && c.outage.startsWith(id + '.'));
   return `<h2>Station ${esc(b.name)}</h2>
-    <p class="sub">${b.vn}-kV-Schaltanlage${b.shuntMvar ? ', Kompensation ' + b.shuntMvar + ' Mvar' : ''}</p>
-    <p>${r.energized ? '<span class="pill ok">Unter Spannung</span>' : '<span class="pill crit">Spannungslos</span>'}</p>
-    <table class="kv">
-      <tr><th>Spannung</th><td>${r.energized ? fmt(r.v * b.vn, 1) + ' kV' : '0 kV'}</td><td>${fmt(r.v * 100, 1)} %</td></tr>
-      <tr><th>Winkel</th><td>${fmt(r.ang * 180 / Math.PI, 1)}°</td><td></td></tr>
-      <tr><th>Last</th><td>${fmt(s.load[id])} MW</td><td>${r.energized ? 'versorgt' : 'unversorgt'}</td></tr>
+    <p class="sub">${b.vn}-kV-Schaltanlage mit Doppelsammelschiene${b.shuntMvar ? ', Kompensation ' + b.shuntMvar + ' Mvar' : ''}</p>
+    <p>${!view.energized ? '<span class="pill crit">Spannungslos</span>' : view.tied ? '<span class="pill ok">Sammelschienen gekuppelt</span>' : '<span class="pill warnp">Sammelschienen getrennt betrieben</span>'}</p>
+    <button class="btn primary" data-act="station" data-id="${id}">Stationsbild öffnen</button>
+    <table class="kv">${barRow(1)}${barRow(2)}
+      <tr><th>Kupplung</th><td>${couplerClosed(topo, id) ? 'geschlossen' : 'offen'}</td><td></td></tr>
+      <tr><th>Last</th><td>${fmt(s.served[id])} MW</td><td>${lost > 0.5 ? fmt(lost) + ' MW aus' : 'versorgt'}</td></tr>
     </table>
-    ${units.length ? '<h3>Einspeisung</h3>' + units.map(u => `<button class="row-link" data-act="pick" data-type="unit" data-id="${u.id}"><span>${esc(u.name)}</span><b>${fmt(s.unitP[u.id])} MW</b></button>`).join('') : ''}
+    ${units.length ? '<h3>Einspeisung</h3>' + units.map(u => `<button class="row-link" data-act="pick" data-type="unit" data-id="${u.id}"><span>${esc(u.name)} <i class="muted">${bayBars(topo, 'U:' + u.id)}</i></span><b>${fmt(s.unitP[u.id])} MW</b></button>`).join('') : ''}
     <h3>Abgänge</h3>
-    ${brs.map(x => { const q = s.branches[x.id]; return `<button class="row-link" data-act="pick" data-type="branch" data-id="${x.id}"><span>${esc(branchName(x))}</span><b class="${q.inService ? loadCls(q.loading) : 'offt'}">${q.inService ? fmt(q.loading) + ' %' : 'AUS'}</b></button>`; }).join('')}`;
+    ${brs.map(x => { const q = s.branches[x.id]; const bay = x.id + ':' + (x.from === id ? 'from' : 'to'); return `<button class="row-link" data-act="pick" data-type="branch" data-id="${x.id}"><span>${esc(branchName(x))} <i class="muted">${bayBars(topo, bay)}</i></span><b class="${q.inService ? loadCls(q.loading) : 'offt'}">${q.inService ? fmt(q.loading) + ' %' : 'AUS'}</b></button>`; }).join('')}
+    ${ca.length ? '<h3>Sammelschienenfehler</h3>' + ca.map(c => `<p class="note ${c.maxLoading > 100 ? 'warn' : ''}">${esc(c.name.replace('Sammelschiene ' + b.name + ' ', ''))}: ${fmt(Math.max(0, c.lostLoad))} MW Last aus, höchste Auslastung danach ${fmt(c.maxLoading)} %.</p>`).join('') : ''}`;
 }
 
 function sideUnit(id) {
-  const u = unitById[id], st = scada.snap.topo.unit[id], s = scada.snap;
+  const u = unitById[id], s = scada.snap, st = { ...s.topo.unit[id], on: unitOn(s.topo, id) };
   const p = s.unitP[id], res = u.type === 'wind' || u.type === 'pv';
   const locked = scada.lockout.has(id);
   const ctl = u.type === 'tie' ? '<p class="note">Der Austausch mit dem Nachbarnetz ergibt sich aus der Leistungsbilanz der Regelzone.</p>' : `
@@ -158,8 +174,10 @@ function sideUnit(id) {
       <tr><th>Leistungsbereich</th><td>${fmt(u.pMin)} bis ${fmt(u.pMax)} MW</td><td></td></tr>
     </table>
     ${ctl}
-    ${u.type === 'tie' ? '' : `<h3>Netzschalter</h3><div class="field"><div><b>Generatorfeld</b><span class="sw ${st.on ? 'on' : 'offs'}">${st.on ? 'EIN' : 'AUS'}</span></div>
-      <button class="btn" data-act="unit-cb" data-id="${id}">${st.on ? 'Ausschalten' : 'Einschalten'}</button></div>`}`;
+    <h3>Schaltfeld</h3><div class="field"><div><b>Station ${esc(busById[u.bus].name)}</b><span class="sw ${s.topo.bays['U:' + id].q0 ? 'on' : 'offs'}">Q0 ${s.topo.bays['U:' + id].q0 ? 'EIN' : 'AUS'}</span>
+      <span class="muted">an ${bayBars(s.topo, 'U:' + id)}</span>
+      <button class="link" data-act="station" data-id="${u.bus}">Stationsbild ${esc(busById[u.bus].name)}</button></div>
+      <button class="btn" data-act="sw" data-bay="U:${id}" data-dev="q0">Q0 ${s.topo.bays['U:' + id].q0 ? 'ausschalten' : 'einschalten'}</button></div>`;
 }
 
 function sideOverview() {
@@ -191,21 +209,23 @@ function tabSecurity() {
   const n1 = scada.n1, viol = n1.filter(isViolation);
   const rows = n1.map(c => {
     const v = isViolation(c);
-    const pick = c.kind === 'unit' ? 'unit' : 'branch';
+    const pick = c.kind === 'unit' ? 'unit' : c.kind === 'bar' ? 'bus' : 'branch';
+    const pid = c.kind === 'bar' ? c.outage.split('.')[0] : c.outage;
     return `<tr class="${v ? 'viol' : ''}">
-      <td><span class="chip ${v ? 'p2' : 'okc'}">${v ? 'Verletzung' : 'sicher'}</span></td>
-      <td><button class="link" data-act="pick" data-type="${pick}" data-id="${c.outage}">${esc(c.name)}</button></td>
-      <td>${c.kind === 'unit' ? 'Erzeugung' : c.kind === 'trafo' ? 'Transformator' : 'Leitung'}</td>
+      <td><span class="chip ${v ? 'p2' : c.kind === 'bar' ? 'p3' : 'okc'}">${v ? 'Verletzung' : c.kind === 'bar' ? 'Sonderfall' : 'sicher'}</span></td>
+      <td><button class="link" data-act="pick" data-type="${pick}" data-id="${pid}">${esc(c.name)}</button></td>
+      <td>${c.kind === 'unit' ? 'Erzeugung' : c.kind === 'trafo' ? 'Transformator' : c.kind === 'bar' ? 'Sammelschiene' : 'Leitung'}</td>
       <td class="num"><b class="${loadCls(c.maxLoading)}">${fmt(c.maxLoading)} %</b></td>
       <td>${c.worstBranch ? esc(branchName(branchById[c.worstBranch])) : ''}</td>
-      <td class="num">${c.lostLoad > 1 ? fmt(c.lostLoad) + ' MW' : '0'}</td>
+      <td class="num">${c.lostLoad > 1 ? fmt(c.lostLoad) + ' MW' : '0 MW'}</td>
       <td class="num">${fmt(c.minV * 100, 1)} %</td>
       <td>${c.split ? 'Netztrennung' : ''}${c.converged ? '' : ' Lastfluss nicht lösbar'}</td></tr>`;
   }).join('');
   return `<div class="pane-head"><h2>Netzsicherheitsrechnung</h2>
       <p class="${viol.length ? 'note warn' : 'note okn'}">${viol.length
-    ? `(n-1)-Kriterium verletzt in ${viol.length} von ${n1.length} Ausfallvarianten. Abhilfe: Einspeisung verlagern (Reiter Erzeugung) oder Schaltzustand ändern.`
-    : `(n-1)-Kriterium erfüllt. ${n1.length} Ausfallvarianten gerechnet, keine führt zu Überlast oder Versorgungsausfall.`}</p></div>
+    ? `(n-1)-Kriterium verletzt in ${viol.length} von ${n1.filter(c => c.kind !== 'bar').length} Ausfallvarianten. Abhilfe: Einspeisung verlagern (Reiter Erzeugung) oder Schaltzustand ändern.`
+    : `(n-1)-Kriterium erfüllt. ${n1.filter(c => c.kind !== 'bar').length} Ausfallvarianten gerechnet, keine führt zu Überlast oder Folgeausfällen.`}</p>
+      <p class="note">Sammelschienenfehler sind außergewöhnliche Ausfälle: Sie werden mitgerechnet und als Sonderfall gezeigt, zählen aber nicht zum (n-1)-Kriterium.</p></div>
     <div class="scroll" data-scroll="sec"><table class="tbl"><thead><tr><th>Bewertung</th><th>Ausfall von</th><th>Art</th><th class="num">Höchste Auslastung</th><th>auf Zweig</th><th class="num">Lastausfall</th><th class="num">Min. Spannung</th><th>Bemerkung</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
@@ -255,7 +275,7 @@ function drawCharts() {
 function tabGeneration() {
   const s = scada.snap;
   const rows = NET.units.filter(u => u.type !== 'tie').map(u => {
-    const st = s.topo.unit[u.id], p = s.unitP[u.id];
+    const st = { ...s.topo.unit[u.id], on: unitOn(s.topo, u.id) }, p = s.unitP[u.id];
     const res = u.type === 'wind' || u.type === 'pv';
     return `<tr>
       <td><button class="link" data-act="pick" data-type="unit" data-id="${u.id}">${esc(u.name)}</button></td>
@@ -272,6 +292,20 @@ function tabGeneration() {
     <p class="note">Im Fahrplanbetrieb decken die steuerbaren Einheiten die Residuallast nach Einsatzreihenfolge. Ein Handsollwert begrenzt Wind und PV oder legt die Leistung eines Kraftwerks fest; die übrigen Fahrplaneinheiten gleichen aus.</p></div>
     <div class="scroll" data-scroll="gen"><table class="tbl"><thead><tr><th>Einheit</th><th>Station</th><th>Netzschalter</th><th class="num">Ist MW</th><th class="num">Verfügbar MW</th><th>Betriebsart</th><th>Sollwert MW</th></tr></thead><tbody>${rows}</tbody></table>
     <p class="note">Austausch über die Kuppelstelle Ostmark: <b>${fmt(Math.abs(s.unitP.TIE))} MW ${s.unitP.TIE >= 0 ? 'Import' : 'Export'}</b></p></div>`;
+}
+
+function tabStation() {
+  const id = ui.station, b = busById[id], s = scada.snap, view = s.st[id];
+  const chips = NET.buses.map(x => {
+    const v = s.st[x.id];
+    const mark = !v.energized ? ' crit' : !v.tied ? ' split' : '';
+    return `<button class="seg${mark}" data-act="station" data-id="${x.id}" aria-pressed="${x.id === id}">${esc(x.name)}${!v.tied ? ' ·' : ''}</button>`;
+  }).join('');
+  return `<div class="pane-head"><h2>Stationsbild ${esc(b.name)}, ${b.vn} kV</h2>
+    <div class="filters wrap">${chips}</div>
+    <p>${!view.energized ? '<span class="pill crit">Spannungslos</span>' : view.tied ? '<span class="pill ok">Sammelschienen gekuppelt</span>' : '<span class="pill warnp">Sammelschienen getrennt betrieben</span>'}
+      <span class="muted">Schaltgerät anklicken, um die Schalthandlung anzuwählen. Q1/Q2 Sammelschienentrenner, Q0 Leistungsschalter, Q9 Abgangstrenner, Q8 Erdungstrenner. Leistung positiv = aus der Station heraus.</span></p></div>
+    <div class="scroll station-scroll" data-scroll="st">${stationSvg(id, s, scada.lockout)}</div>`;
 }
 
 function tabLogs() {
@@ -302,6 +336,10 @@ function tabTrainer() {
       <section><h3>Kraftwerksausfall</h3><p>Die Einheit trennt sich vom Netz, die Frequenz bricht kurz ein.</p>
         <div class="inline"><select id="tr-unit" aria-label="Einheit">${units}</select>
         <button class="btn" data-act="tr-unit">Ausfall auslösen</button></div></section>
+      <section><h3>Sammelschienenfehler</h3><p>Der Sammelschienenschutz löst alle Felder an dieser Schiene aus, einschließlich der Kupplung.</p>
+        <div class="inline"><select id="tr-bus" aria-label="Station">${NET.buses.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select>
+        <select id="tr-bar" aria-label="Sammelschiene"><option value="1">SS1</option><option value="2">SS2</option></select>
+        <button class="btn" data-act="tr-bus">Fehler auslösen</button></div></section>
       <section><h3>Sturmfront</h3><p>Vier Stunden sehr hohe Windeinspeisung im Norden. Typischer Auslöser für Nord-Süd-Engpässe.</p>
         <button class="btn" data-act="tr-storm">Sturmfront starten</button></section>
       <section><h3>Zufällige Störungen</h3><p>Gelegentliche Leitungsfehler während die Simulation läuft.</p>
@@ -315,7 +353,7 @@ function renderTab() {
   body.hidden = ui.tab === 'netz';
   document.querySelectorAll('[data-act="tab"]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.v === ui.tab)));
   if (ui.tab === 'netz') return;
-  const html = ui.tab === 'sicherheit' ? tabSecurity() : ui.tab === 'prognose' ? tabForecast()
+  const html = ui.tab === 'sicherheit' ? tabSecurity() : ui.tab === 'station' ? tabStation() : ui.tab === 'prognose' ? tabForecast()
     : ui.tab === 'erzeugung' ? tabGeneration() : ui.tab === 'protokolle' ? tabLogs() : tabTrainer();
   if (ui.tab === 'prognose') {
     // Diagramme nicht bei jedem Zyklus neu aufbauen
@@ -362,8 +400,9 @@ function renderAll(force = false) {
 // ---------- Bedienung ----------
 function pick(sel) {
   if (sel && sel.type === 'cb') {
+    const bay = sel.id + ':' + sel.end;
     ui.sel = { type: 'branch', id: sel.id };
-    scada.select({ kind: 'cb', branch: sel.id, end: sel.end, close: !scada.snap.topo.cb[sel.id][sel.end] });
+    scada.select({ kind: 'sw', bay, dev: 'q0', close: !scada.snap.topo.bays[bay].q0 });
   } else {
     ui.sel = sel ? { type: sel.type, id: sel.id } : null;
   }
@@ -387,12 +426,13 @@ document.addEventListener('click', e => {
     case 'pick-none': ui.sel = null; break;
     case 'pick-ref': {
       const id = d.id;
+      if (busById[id]) ui.station = id;
       ui.sel = branchById[id] ? { type: 'branch', id } : busById[id] ? { type: 'bus', id } : unitById[id] ? { type: 'unit', id } : null;
       ui.tab = 'netz';
       break;
     }
-    case 'cb': scada.select({ kind: 'cb', branch: d.id, end: d.end, close: !scada.snap.topo.cb[d.id][d.end] }); break;
-    case 'unit-cb': scada.select({ kind: 'unit', id: d.id, on: !scada.snap.topo.unit[d.id].on }); break;
+    case 'sw': scada.select({ kind: 'sw', bay: d.bay, dev: d.dev, close: !scada.snap.topo.bays[d.bay][d.dev] }); break;
+    case 'station': ui.station = d.id; ui.tab = 'station'; break;
     case 'op-cancel': scada.cancel(); break;
     case 'op-exec': {
       const ov = $('dlg-override');
@@ -419,6 +459,11 @@ document.addEventListener('click', e => {
     case 'tr-unit': {
       const id = $('tr-unit').value;
       toast(scada.trainerUnitTrip(id) ? 'Ausfall eingespielt: ' + unitById[id].name : 'Diese Einheit ist bereits vom Netz.', 'info');
+      break;
+    }
+    case 'tr-bus': {
+      const st = $('tr-bus').value, n = Number($('tr-bar').value);
+      toast(scada.trainerBusFault(st, n) ? `Sammelschienenfehler eingespielt: ${busById[st].name} SS${n}` : 'An dieser Sammelschiene liegt kein eingeschaltetes Feld.', 'info');
       break;
     }
     case 'tr-storm': scada.trainerStorm(); toast('Sturmfront gestartet. Die Vorschaurechnung berücksichtigt die Warnung.', 'info'); break;

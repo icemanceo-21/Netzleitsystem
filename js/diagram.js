@@ -2,6 +2,7 @@
 // danach werden je Zyklus nur Attribute und Texte aktualisiert.
 
 import { NET, busById, branchName } from './network.js';
+import { unitOn } from './topology.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const STUB = 26;
@@ -104,7 +105,9 @@ export class Diagram {
       el('title', {}, g, `Station ${b.name}, ${b.vn} kV`);
       const hh = b.vn === 380 ? 7 : 5;
       el('rect', { x: gb.x - gb.w / 2 - 4, y: gb.y - 10, width: gb.w + 8, height: 20, class: 'bus-hit' }, g);
-      const bar = el('rect', { x: gb.x - gb.w / 2, y: gb.y - hh / 2, width: gb.w, height: hh, rx: 1.5, class: 'bus-bar' }, g);
+      const bar1 = el('rect', { x: gb.x - gb.w / 2, y: gb.y - 5, width: gb.w, height: 3.6, rx: 1, class: 'bus-bar' }, g);
+      const bar2 = el('rect', { x: gb.x - gb.w / 2, y: gb.y + 1.4, width: gb.w, height: 3.6, rx: 1, class: 'bus-bar' }, g);
+      const bar = [bar1, bar2];
       const left = b.lab === 'l';
       const tx = left ? gb.x - gb.w / 2 - 9 : gb.x + gb.w / 2 + 9;
       const anchor = left ? 'end' : 'start';
@@ -142,7 +145,7 @@ export class Diagram {
 
   update(snap, sel, lockout) {
     for (const br of NET.branches) {
-      const p = this.parts.branch[br.id], r = snap.branches[br.id], cb = snap.topo.cb[br.id];
+      const p = this.parts.branch[br.id], r = snap.branches[br.id], cb = { from: snap.topo.bays[br.id + ':from'].q0, to: snap.topo.bays[br.id + ':to'].q0 };
       const cls = !r.inService ? 'off' : r.loading >= 100 ? 'crit' : r.loading >= 90 ? 'warn' : '';
       p.path.setAttribute('class', `br-line v${br.vn}${br.kind === 'trafo' ? ' trafo' : ''} ${cls}`);
       if (p.sym) for (const c of p.sym) c.setAttribute('class', 'trafo-sym ' + cls);
@@ -168,15 +171,26 @@ export class Diagram {
       }
     }
     for (const b of NET.buses) {
-      const p = this.parts.bus[b.id], r = snap.buses[b.id];
-      const bad = !r.energized ? 'dead' : (r.v < 0.95 || r.v > 1.105) ? 'crit' : (r.v < 1.0 || r.v > 1.09) ? 'warn' : '';
-      p.bar.setAttribute('class', `bus-bar ${bad}` + (sel && sel.type === 'bus' && sel.id === b.id ? ' sel' : ''));
-      p.kv.textContent = r.energized ? `${(r.v * b.vn).toFixed(0)} kV` : 'spannungslos';
-      p.kv.setAttribute('class', 'bus-val ' + bad);
-      p.load.textContent = `Last ${fmt(r.energized ? snap.load[b.id] : 0)} MW`;
+      const p = this.parts.bus[b.id], view = snap.st[b.id];
+      const state = r => !r.energized ? 'dead' : (r.v < 0.95 || r.v > 1.105) ? 'crit' : (r.v < 1.0 || r.v > 1.09) ? 'warn' : '';
+      const selCls = sel && sel.type === 'bus' && sel.id === b.id ? ' sel' : '';
+      const c1 = state(view.bars[1]), c2 = state(view.bars[2]);
+      p.bar[0].setAttribute('class', `bus-bar ${c1}${selCls}`);
+      p.bar[1].setAttribute('class', `bus-bar ${c2}${selCls}`);
+      const kv = r => r.energized ? (r.v * b.vn).toFixed(0) : '0';
+      if (view.tied) {
+        p.kv.textContent = view.energized ? `${kv(view.main)} kV` : 'spannungslos';
+        p.kv.setAttribute('class', 'bus-val ' + c1);
+      } else {
+        p.kv.textContent = `${kv(view.bars[1])} | ${kv(view.bars[2])} kV`;
+        p.kv.setAttribute('class', 'bus-val ' + (c1 === 'dead' || c2 === 'dead' ? 'dead' : c1 || c2 || 'split'));
+      }
+      const lost = snap.load[b.id] - snap.served[b.id];
+      p.load.textContent = `Last ${fmt(snap.served[b.id])} MW` + (lost > 0.5 ? ` (${fmt(lost)} aus)` : '');
+      p.load.setAttribute('class', 'load-row' + (lost > 0.5 ? ' crit' : ''));
     }
     for (const u of NET.units) {
-      const p = this.parts.unit[u.id], st = snap.topo.unit[u.id];
+      const p = this.parts.unit[u.id], st = { ...snap.topo.unit[u.id], on: unitOn(snap.topo, u.id) };
       const v = snap.unitP[u.id];
       let txt;
       if (!st.on) txt = `${u.short} AUS`;

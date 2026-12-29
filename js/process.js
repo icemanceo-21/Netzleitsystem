@@ -3,8 +3,9 @@
 // mit dem Prozess. An dieser Stelle dockt später eine echte Protokollanbindung an
 // (z. B. IEC 60870-5-104 oder IEC 61850), ohne dass sich die Leitsystemlogik ändert.
 
-import { initialTopology, branchName, unitById, branchById } from './network.js';
-import { inputsAt, evaluate, branchInService } from './gridcalc.js';
+import { branchName, unitById, branchById, busById, bayById } from './network.js';
+import { inputsAt, evaluate } from './gridcalc.js';
+import { initialTopology, branchInService, unitOn, openBranch, tripBusbar, barInUse } from './topology.js';
 
 const TRIP_INSTANT = 135;   // % Auslastung: sofortige Schutzauslösung
 const TRIP_DELAYED = 110;   // % Auslastung: Auslösung nach TRIP_DELAY_MIN
@@ -86,20 +87,30 @@ export class GridProcess {
 
   tripBranch(id, cause) {
     if (!branchInService(this.topo, id)) return false;
-    this.topo.cb[id].from = false;
-    this.topo.cb[id].to = false;
+    openBranch(this.topo, id);
     this.overload[id] = 0;
     this.emit('trip-branch', id, `Schutzauslösung ${branchName(branchById[id])}: ${cause}`, { cause });
     return true;
   }
 
   tripUnit(id, cause = 'Kraftwerksschutz') {
-    const st = this.topo.unit[id];
-    if (!st.on) return false;
+    if (!unitOn(this.topo, id)) return false;
     const p = this.result.unitP[id] || 0;
-    st.on = false;
+    this.topo.bays['U:' + id].q0 = false;
     this.freqDev -= p / 9000;
     this.emit('trip-unit', id, `Ausfall ${unitById[id].name}: ${cause}, ${p.toFixed(0)} MW`, { cause, p });
+    return true;
+  }
+
+  // Sammelschienenfehler: der Sammelschienenschutz öffnet alle Felder an dieser Schiene
+  busbarFault(station, n) {
+    if (!barInUse(this.topo, station, n)) return false;
+    const lostGen = this.net.units.filter(u => u.bus === station && this.topo.bays['U:' + u.id]['q' + n])
+      .reduce((s, u) => s + (this.result.unitP[u.id] || 0), 0);
+    const tripped = tripBusbar(this.topo, station, n);
+    if (!tripped.length) return false;
+    this.freqDev -= lostGen / 9000;
+    this.emit('trip-bar', `${station}.${n}`, `Sammelschienenschutz ${busById[station].name} SS${n}: ${tripped.length} Felder ausgelöst`, { station, n });
     return true;
   }
 
@@ -118,19 +129,14 @@ export class GridProcess {
 
   // Befehlsrichtung. Rückgabe { ok } oder { ok: false, error }
   command(cmd) {
-    if (cmd.type === 'cb') {
-      const c = this.topo.cb[cmd.branch];
-      if (!c) return { ok: false, error: 'Unbekanntes Betriebsmittel' };
-      if (c[cmd.end] === cmd.close) return { ok: false, error: 'Schalter ist bereits in dieser Stellung' };
-      c[cmd.end] = cmd.close;
-      this.overload[cmd.branch] = 0;
-    } else if (cmd.type === 'unit-cb') {
-      const st = this.topo.unit[cmd.id];
-      if (!st) return { ok: false, error: 'Unbekannte Einheit' };
-      if (st.on === cmd.on) return { ok: false, error: 'Schalter ist bereits in dieser Stellung' };
-      const p = this.result.unitP[cmd.id] || 0;
-      st.on = cmd.on;
-      if (!cmd.on) this.freqDev -= p / 9000;
+    if (cmd.type === 'sw') {
+      const st = this.topo.bays[cmd.bay];
+      if (!st || !(cmd.dev in st)) return { ok: false, error: 'Unbekanntes Schaltgerät' };
+      if (st[cmd.dev] === cmd.close) return { ok: false, error: 'Schaltgerät ist bereits in dieser Stellung' };
+      const bay = bayById[cmd.bay];
+      if (bay.kind === 'unit' && cmd.dev === 'q0' && !cmd.close) this.freqDev -= (this.result.unitP[bay.ref] || 0) / 9000;
+      st[cmd.dev] = cmd.close;
+      if (bay.kind === 'line' || bay.kind === 'trafo') this.overload[bay.ref] = 0;
     } else if (cmd.type === 'unit-set') {
       const st = this.topo.unit[cmd.id];
       if (!st) return { ok: false, error: 'Unbekannte Einheit' };
@@ -147,7 +153,7 @@ export class GridProcess {
   measurements() {
     const r = this.result;
     let load = 0, gen = 0, res = 0;
-    for (const b of this.net.buses) if (r.lf.buses[b.id].energized) load += this.inputs.load[b.id];
+    load = r.servedLoad;
     for (const u of this.net.units) {
       if (u.type === 'tie') continue;
       const p = r.unitP[u.id];
@@ -158,7 +164,8 @@ export class GridProcess {
       tMin: this.tMin,
       freq: 50 + this.freqDev,
       converged: r.lf.converged,
-      buses: r.lf.buses,
+      st: r.st,
+      served: r.served,
       branches: r.lf.branches,
       unitP: r.unitP,
       avail: this.inputs.avail,

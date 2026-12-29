@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { solveLoadFlow } from '../js/loadflow.js';
-import { NET, initialTopology, cloneTopology } from '../js/network.js';
+import { NET, bayById } from '../js/network.js';
+import { initialTopology, cloneTopology, stationTied, branchInService } from '../js/topology.js';
 import { inputsAt, evaluate, dispatch } from '../js/gridcalc.js';
-import { checkSwitching } from '../js/switching.js';
+import { checkSwitching, interlocks } from '../js/switching.js';
 import { contingencyAnalysis } from '../js/security.js';
 import { AlarmEngine } from '../js/alarms.js';
 import { Scada } from '../js/scada.js';
@@ -60,14 +61,19 @@ test('Einsatz: Handsollwert begrenzt Windpark, Fahrplaneinheiten gleichen aus', 
   assert.ok(b.G_WTL + b.G_KWL + b.G_ALP > a.G_WTL + a.G_KWL + a.G_ALP);
 });
 
-test('Schaltprüfung: Freischalten der letzten Verbindung warnt vor Versorgungsunterbrechung', () => {
+// Hügelland hängt nur noch an L16: L17 freigeschaltet, PV vom Netz
+function stubTopology() {
   const topo = initialTopology();
+  topo.bays['L17:from'].q0 = false;
+  topo.bays['U:G_HGL'].q0 = false;
+  return topo;
+}
+
+test('Schaltprüfung: Freischalten der letzten Verbindung warnt vor Versorgungsunterbrechung', () => {
+  const topo = stubTopology();
   const inp = inputsAt(NET, 600);
-  // 220-kV-Ring auftrennen, sodass Hügelland nur noch über L16 hängt
-  topo.cb.L17.from = false;
-  topo.unit.G_HGL.on = false;
   const base = evaluate(NET, topo, inp);
-  const c = checkSwitching(NET, topo, inp, base, { kind: 'cb', branch: 'L16', end: 'from', close: false });
+  const c = checkSwitching(NET, topo, inp, base, { kind: 'sw', bay: 'L16:from', dev: 'q0', close: false });
   assert.equal(c.blocked.length, 0);
   assert.ok(c.warnings.some(w => w.includes('Versorgungsunterbrechung')));
 });
@@ -77,12 +83,12 @@ test('Schaltprüfung: Einschalten nach Schutzauslösung ist bis zur Quittierung 
   s.speed = 0;
   s.trainerLineFault('L08');
   assert.equal(s.snap.branches.L08.inService, false);
-  s.select({ kind: 'cb', branch: 'L08', end: 'from', close: true });
+  s.select({ kind: 'sw', bay: 'L08:from', dev: 'q0', close: true });
   assert.equal(s.operate().ok, false);
   s.ack('trip:L08');
-  s.select({ kind: 'cb', branch: 'L08', end: 'from', close: true });
+  s.select({ kind: 'sw', bay: 'L08:from', dev: 'q0', close: true });
   assert.equal(s.operate(true).ok, true);
-  s.select({ kind: 'cb', branch: 'L08', end: 'to', close: true });
+  s.select({ kind: 'sw', bay: 'L08:to', dev: 'q0', close: true });
   const r = s.operate(true);
   assert.equal(r.ok, true, r.error);
   assert.equal(s.snap.branches.L08.inService, true);
@@ -90,15 +96,80 @@ test('Schaltprüfung: Einschalten nach Schutzauslösung ist bis zur Quittierung 
 });
 
 test('Ausfallrechnung liefert je Zweig ein Ergebnis und erkennt Stichanbindung', () => {
-  const topo = cloneTopology(initialTopology());
-  topo.cb.L17.from = false;
-  topo.unit.G_HGL.on = false;
+  const topo = stubTopology();
   const inp = inputsAt(NET, 600);
   const base = evaluate(NET, topo, inp);
   const ca = contingencyAnalysis(NET, topo, inp, base);
   const l16 = ca.find(c => c.outage === 'L16');
   assert.ok(l16.lostLoad > 100);
+  assert.ok(ca.some(c => c.kind === 'bar'));
   assert.equal(ca[0].outage, 'L16');
+});
+
+test('Topologie: geöffnete Kupplung trennt die Sammelschienen, Ergebnis bleibt lösbar', () => {
+  const topo = initialTopology();
+  assert.equal(stationTied(topo, 'MST'), true);
+  topo.bays['K:MST'].q0 = false;
+  assert.equal(stationTied(topo, 'MST'), false);
+  const inp = inputsAt(NET, 600);
+  const r = evaluate(NET, topo, inp);
+  assert.ok(r.lf.converged);
+  assert.equal(r.st.MST.tied, false);
+  assert.notEqual(r.st.MST.bars[1].v, r.st.MST.bars[2].v);
+  assert.equal(r.lostLoad, 0);
+});
+
+test('Feldverriegelung: Trenner nicht unter Last, Sammelschienenwechsel nur mit Kupplung', () => {
+  const topo = initialTopology();
+  const bay = bayById['L08:from']; // liegt auf einer Sammelschiene, Q0 ein
+  const on = topo.bays[bay.id].q1 ? 'q1' : 'q2', off = on === 'q1' ? 'q2' : 'q1';
+  // Sammelschienenwechsel bei geschlossener Kupplung: zweiten Trenner einlegen, ersten öffnen
+  assert.equal(interlocks(topo, bay, off, true).length, 0);
+  topo.bays[bay.id][off] = true;
+  assert.equal(interlocks(topo, bay, on, false).length, 0);
+  // Kupplung darf jetzt nicht geöffnet werden
+  assert.ok(interlocks(topo, bayById['K:KWL'], 'q0', false).length > 0);
+  topo.bays[bay.id][on] = false;
+  // einziger Trenner unter Last: gesperrt
+  assert.ok(interlocks(topo, bay, off, false).length > 0);
+  // ohne Kupplung kein Sammelschienenwechsel
+  topo.bays['K:KWL'].q0 = false;
+  assert.ok(interlocks(topo, bay, on, true).length > 0);
+});
+
+test('Feldverriegelung: Freischalten und Erden einer Leitung in der richtigen Reihenfolge', () => {
+  const topo = initialTopology();
+  const a = bayById['L08:from'], b = bayById['L08:to'];
+  assert.ok(interlocks(topo, a, 'q9', false).length > 0, 'Q9 nicht unter Last');
+  assert.ok(interlocks(topo, a, 'q8', true).length > 0, 'nicht erden bei geschlossenem Q9');
+  topo.bays[a.id].q0 = false;
+  assert.equal(interlocks(topo, a, 'q9', false).length, 0);
+  topo.bays[a.id].q9 = false;
+  assert.ok(interlocks(topo, a, 'q8', true).length > 0, 'Gegenseite speist noch');
+  topo.bays[b.id].q0 = false; topo.bays[b.id].q9 = false;
+  assert.equal(interlocks(topo, a, 'q8', true).length, 0);
+  topo.bays[a.id].q8 = true;
+  assert.equal(branchInService(topo, 'L08'), false);
+  // Gegenseite darf nicht auf die geerdete Leitung einschalten
+  topo.bays[b.id].q9 = true;
+  assert.ok(interlocks(topo, b, 'q0', true).some(x => x.includes('geerdet')));
+  assert.ok(interlocks(topo, a, 'q9', true).length > 0, 'Q9 nicht einlegen bei geschlossenem Q8');
+});
+
+test('Sammelschienenfehler: Schutz löst die Felder der Schiene aus, andere Schiene bleibt in Betrieb', () => {
+  const s = new Scada();
+  s.speed = 0;
+  assert.ok(s.trainerBusFault('MST', 1));
+  const v = s.snap.st.MST;
+  assert.equal(v.tied, false);
+  assert.equal(v.bars[1].energized, false);
+  assert.equal(v.bars[2].energized, true);
+  assert.ok(s.snap.totals.lostLoad > 100);
+  assert.ok(s.alarms.list().some(a => a.key === 'trip:BB:MST.1'));
+  // Wiederzuschalten auf die gestörte Schiene ist bis zur Quittierung gesperrt
+  const bay = Object.keys(s.snap.topo.bays).find(k => k.endsWith(':to') && k.startsWith('L06'));
+  const c = s.check({ kind: 'sw', bay: 'K:MST', dev: 'q0', close: true });
+  assert.ok(c.blocked.length > 0, bay);
 });
 
 test('Alarmverarbeitung: kommt, geht, quittieren', () => {

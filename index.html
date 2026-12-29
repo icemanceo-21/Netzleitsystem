@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Netzleitsystem Regelzone Mitte</title>
-<meta name="claude:search" content="Prototyp eines Netzleitsystems für ein fiktives 380/220-kV-Übertragungsnetz mit eingebautem Simulator. Man überwacht das Netzbild mit Lastflüssen, quittiert Alarme, führt Schalthandlungen mit Schaltprüfung aus, steuert Erzeugung und Redispatch und sieht Ausfallrechnung (n-1) und 24-Stunden-Vorschau. Dunkle Leitwarten-Oberfläche auf Deutsch, auch SCADA, EMS oder Leitstand genannt.">
+<meta name="claude:search" content="Prototyp eines Netzleitsystems für ein fiktives 380/220-kV-Übertragungsnetz mit eingebautem Simulator. Man überwacht das Netzbild mit Lastflüssen, quittiert Alarme, schaltet im Stationsbild Trenner und Leistungsschalter an Doppelsammelschienen mit Verriegelung, steuert Erzeugung und Redispatch und sieht Ausfallrechnung (n-1) und 24-Stunden-Vorschau. Dunkle Leitwarten-Oberfläche auf Deutsch, auch SCADA, EMS oder Leitstand genannt.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
@@ -30,6 +30,7 @@
 
   <nav class="tabs" role="tablist" aria-label="Ansichten">
     <button role="tab" data-act="tab" data-v="netz">Netzbild</button>
+    <button role="tab" data-act="tab" data-v="station">Stationsbild</button>
     <button role="tab" data-act="tab" data-v="sicherheit">Netzsicherheit</button>
     <button role="tab" data-act="tab" data-v="prognose">Prognose</button>
     <button role="tab" data-act="tab" data-v="erzeugung">Erzeugung</button>

@@ -5,8 +5,11 @@
 import { solveLoadFlow } from './loadflow.js';
 import { LOAD_PF_TAN } from './network.js';
 import { resFactor, loadFactor } from './profiles.js';
+import { stationTied, bayNode, barNode, branchInService, unitOn } from './topology.js';
 
-// Eingangsgrößen zum Zeitpunkt tMin: Last je Knoten und Dargebot je EE-Einheit
+export { branchInService };
+
+// Eingangsgrößen zum Zeitpunkt tMin: Last je Station und Dargebot je EE-Einheit
 export function inputsAt(net, tMin, { forecast = false, windBoost = 0, loadScale = 1 } = {}) {
   const lf = loadFactor(tMin, forecast) * loadScale;
   const load = {}, avail = {};
@@ -29,8 +32,7 @@ export function dispatch(net, topo, inputs) {
   const auto = [];
   for (const u of net.units) {
     const st = topo.unit[u.id];
-    if (u.type === 'tie') { p[u.id] = 0; continue; }
-    if (!st.on) { p[u.id] = 0; continue; }
+    if (u.type === 'tie' || !unitOn(topo, u.id)) { p[u.id] = 0; continue; }
     if (u.type === 'wind' || u.type === 'pv') {
       const a = inputs.avail[u.id] || 0;
       p[u.id] = st.mode === 'hand' ? Math.min(a, Math.max(0, st.setpoint)) : a;
@@ -59,53 +61,70 @@ export function dispatch(net, topo, inputs) {
   return p;
 }
 
-export function branchInService(topo, id) {
-  const c = topo.cb[id];
-  return c.from && c.to;
-}
-
 // Vollständige Netzzustandsberechnung. fixedP: Einsatz vorgeben (für Ausfallrechnung).
 export function evaluate(net, topo, inputs, { fixedP = null, init = null } = {}) {
   const p = fixedP || dispatch(net, topo, inputs);
-  const gen = {}, reg = {}, rank = {};
-  for (const u of net.units) {
-    const on = topo.unit[u.id].on;
-    gen[u.bus] = (gen[u.bus] || 0) + (on ? p[u.id] : 0);
-    if (on) {
-      reg[u.bus] = true;
-      rank[u.bus] = Math.max(rank[u.bus] || 0, u.slackRank || 0);
+
+  // Topologieerkennung: elektrische Knoten je Station (eine oder zwei Sammelschienen)
+  const tied = {}, nodes = new Map();
+  for (const b of net.buses) {
+    tied[b.id] = stationTied(topo, b.id);
+    for (const id of tied[b.id] ? [b.id] : [b.id + '.1', b.id + '.2']) {
+      nodes.set(id, { id, p: 0, q: 0, vSet: b.vSet || 1.04, regulating: false, slackRank: 0, bSh: 0 });
+    }
+    if (b.shuntMvar) nodes.get(barNode(b.id, 1, tied[b.id])).bSh = b.shuntMvar / net.sbase;
+  }
+  const nodeOf = {};
+  const unitsAt = {};
+  let lostLoad = 0;
+  for (const bay of net.bays) {
+    const n = nodeOf[bay.id] = bayNode(topo, bay, tied[bay.station]);
+    if (bay.kind === 'unit' && n) {
+      const u = net.units.find(x => x.id === bay.ref), nd = nodes.get(n);
+      nd.p += p[u.id]; nd.regulating = true;
+      nd.slackRank = Math.max(nd.slackRank, u.slackRank || 0);
+      (unitsAt[n] = unitsAt[n] || []).push(u);
+    } else if (bay.kind === 'load') {
+      const mw = inputs.load[bay.station] * bay.share;
+      if (n) { const nd = nodes.get(n); nd.p -= mw; nd.q -= mw * LOAD_PF_TAN; }
     }
   }
-  const buses = net.buses.map(b => ({
-    id: b.id,
-    p: (gen[b.id] || 0) - inputs.load[b.id],
-    q: -inputs.load[b.id] * LOAD_PF_TAN,
-    vSet: b.vSet || 1.04,
-    regulating: !!reg[b.id],
-    slackRank: rank[b.id] || 0,
-    bSh: (b.shuntMvar || 0) / net.sbase,
-  }));
-  const branches = net.branches.map(br => ({ ...br, inService: branchInService(topo, br.id) }));
-  const lf = solveLoadFlow(buses, branches, net.sbase, { init });
+  const branches = net.branches.map(br => {
+    const f = nodeOf[br.id + ':from'], t = nodeOf[br.id + ':to'];
+    const on = !!f && !!t;
+    return { ...br, from: on ? f : barNode(br.from, 1, tied[br.from]), to: on ? t : barNode(br.to, 1, tied[br.to]), inService: on };
+  });
+  const lf = solveLoadFlow([...nodes.values()], branches, net.sbase, { init });
 
   // Bilanzknoten: tatsächliche Einspeisung aus dem Lastfluss übernehmen
   const unitP = { ...p };
-  for (const b of net.buses) {
-    const r = lf.buses[b.id];
-    if (!r.slack) continue;
-    const here = net.units.filter(u => u.bus === b.id && topo.unit[u.id].on);
-    const slackUnit = here.sort((a, c) => (c.slackRank || 0) - (a.slackRank || 0))[0];
-    if (!slackUnit) continue;
-    const others = here.filter(u => u !== slackUnit).reduce((s, u) => s + p[u.id], 0);
-    unitP[slackUnit.id] = r.pInj + inputs.load[b.id] - others;
+  for (const [id, nd] of nodes) {
+    const r = lf.buses[id];
+    if (!r.slack || !unitsAt[id]) continue;
+    const here = unitsAt[id].slice().sort((a, c) => (c.slackRank || 0) - (a.slackRank || 0));
+    const slackUnit = here[0];
+    const others = here.slice(1).reduce((s, u) => s + p[u.id], 0);
+    unitP[slackUnit.id] = r.pInj - (nd.p - here.reduce((s, u) => s + p[u.id], 0)) - others;
   }
-  let lostLoad = 0, servedLoad = 0;
-  for (const b of net.buses) {
-    if (lf.buses[b.id].energized) servedLoad += inputs.load[b.id];
-    else { lostLoad += inputs.load[b.id]; }
+  for (const u of net.units) {
+    const n = nodeOf['U:' + u.id];
+    if (!n || !lf.buses[n].energized) unitP[u.id] = 0;
   }
-  for (const u of net.units) if (!lf.buses[u.bus].energized) unitP[u.id] = 0;
-  return { lf, unitP, lostLoad, servedLoad };
+
+  // Sicht je Station: Zustand beider Sammelschienen, versorgte Last
+  const st = {}, served = {};
+  let servedLoad = 0;
+  for (const b of net.buses) {
+    const b1 = lf.buses[barNode(b.id, 1, tied[b.id])], b2 = lf.buses[barNode(b.id, 2, tied[b.id])];
+    st[b.id] = { tied: tied[b.id], bars: { 1: b1, 2: b2 }, main: b1.energized || !b2.energized ? b1 : b2, energized: b1.energized || b2.energized };
+    served[b.id] = 0;
+  }
+  for (const bay of net.bays) {
+    if (bay.kind !== 'load') continue;
+    const mw = inputs.load[bay.station] * bay.share, n = nodeOf[bay.id];
+    if (n && lf.buses[n].energized) { served[bay.station] += mw; servedLoad += mw; } else lostLoad += mw;
+  }
+  return { lf, unitP, lostLoad, servedLoad, st, served, nodeOf };
 }
 
 // Höchste Zweigauslastung eines Rechenergebnisses

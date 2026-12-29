@@ -6,6 +6,7 @@ import { GridProcess } from './process.js';
 import { AlarmEngine } from './alarms.js';
 import { checkSwitching, describeAction } from './switching.js';
 import { contingencyAnalysis, isViolation } from './security.js';
+import { barInUse } from './topology.js';
 import { lookAhead } from './forecast.js';
 
 export const SELECT_TIMEOUT_S = 30;
@@ -67,6 +68,11 @@ export class Scada {
         const u = unitById[e.id];
         this.alarms.raise({ key: 'trip:' + e.id, prio: 1, station: busById[u.bus].name, text: e.text, ref: e.id }, e.t);
         this.lookaheadDirty = true;
+      } else if (e.kind === 'trip-bar') {
+        this.lockout.add('BB:' + e.id);
+        this.alarms.raise({ key: 'trip:BB:' + e.id, prio: 1, station: busById[e.station].name, text: e.text, ref: e.station }, e.t);
+        this.switchLog.unshift({ t: e.t, who: 'Schutz', text: `AUS (Sammelschienenschutz): ${busById[e.station].name} SS${e.n}`, ok: true });
+        this.lookaheadDirty = true;
       } else {
         this.alarms.raise({ key: 'info:' + e.id + ':' + e.t, prio: 3, station: '', text: e.text }, e.t);
         this.lookaheadDirty = true;
@@ -103,16 +109,24 @@ export class Scada {
       }
     }
     for (const b of NET.buses) {
-      const r = s.buses[b.id];
-      if (!r.energized) {
-        out.push({ key: 'dead:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Station spannungslos, ${s.load[b.id].toFixed(0)} MW Last unversorgt` });
-        continue;
+      const view = s.st[b.id];
+      for (const n of view.tied ? [1] : [1, 2]) {
+        const r = view.bars[n];
+        const id = view.tied ? b.id : `${b.id}.${n}`;
+        const bar = view.tied ? '' : ` SS${n}`;
+        if (!r.energized) {
+          const used = view.tied ? (barInUse(this.process.topo, b.id, 1) || barInUse(this.process.topo, b.id, 2)) : barInUse(this.process.topo, b.id, n);
+          if (used) out.push({ key: 'dead:' + id, prio: 1, station: b.name, ref: b.id, text: `Sammelschiene${bar} spannungslos` });
+          continue;
+        }
+        const kv = (r.v * b.vn).toFixed(0);
+        if (on('ull:' + id, L.vLowAlarm, r.v, 0.005, false)) out.push({ key: 'ull:' + id, prio: 1, station: b.name, ref: b.id, text: `Unterspannung${bar} ${kv} kV` });
+        else if (on('ul:' + id, L.vLowWarn, r.v, 0.005, false)) out.push({ key: 'ul:' + id, prio: 2, station: b.name, ref: b.id, text: `Spannung niedrig${bar} ${kv} kV` });
+        if (on('uhh:' + id, L.vHighAlarm, r.v, 0.005)) out.push({ key: 'uhh:' + id, prio: 1, station: b.name, ref: b.id, text: `Überspannung${bar} ${kv} kV` });
+        else if (on('uh:' + id, L.vHighWarn, r.v, 0.005)) out.push({ key: 'uh:' + id, prio: 2, station: b.name, ref: b.id, text: `Spannung hoch${bar} ${kv} kV` });
       }
-      const kv = (r.v * b.vn).toFixed(0);
-      if (on('ull:' + b.id, L.vLowAlarm, r.v, 0.005, false)) out.push({ key: 'ull:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Unterspannung ${kv} kV` });
-      else if (on('ul:' + b.id, L.vLowWarn, r.v, 0.005, false)) out.push({ key: 'ul:' + b.id, prio: 2, station: b.name, ref: b.id, text: `Spannung niedrig ${kv} kV` });
-      if (on('uhh:' + b.id, L.vHighAlarm, r.v, 0.005)) out.push({ key: 'uhh:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Überspannung ${kv} kV` });
-      else if (on('uh:' + b.id, L.vHighWarn, r.v, 0.005)) out.push({ key: 'uh:' + b.id, prio: 2, station: b.name, ref: b.id, text: `Spannung hoch ${kv} kV` });
+      const lost = s.load[b.id] - s.served[b.id];
+      if (lost > 0.5) out.push({ key: 'lost:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Versorgungsunterbrechung: ${lost.toFixed(0)} MW Last unversorgt` });
     }
     const df = Math.abs(s.freq - 50);
     if (on('ff', L.fAlarm, df, 0.02)) out.push({ key: 'ff', prio: 1, station: 'Netz', text: `Frequenzabweichung ${s.freq.toFixed(3)} Hz` });
@@ -121,7 +135,7 @@ export class Scada {
     const viol = this.n1.filter(isViolation);
     if (viol.length) {
       const w = viol[0];
-      const what = w.lostLoad > 1 ? `${w.lostLoad.toFixed(0)} MW Versorgungsausfall`
+      const what = w.lostLoad > 1 && w.maxLoading <= 100 ? `${w.lostLoad.toFixed(0)} MW Versorgungsausfall`
         : `${branchName(branchById[w.worstBranch])} ${w.maxLoading.toFixed(0)} %`;
       out.push({ key: 'n1', prio: 2, station: 'Netz', text: `(n-1)-Sicherheit verletzt in ${viol.length} Ausfallvariante${viol.length > 1 ? 'n' : ''}. Kritisch: Ausfall ${w.name} führt zu ${what}` });
     }
@@ -175,7 +189,7 @@ export class Scada {
       return { ok: false, error: 'Warnungen müssen bestätigt werden.' };
     }
     const a = sel.action;
-    const cmd = a.kind === 'cb' ? { type: 'cb', branch: a.branch, end: a.end, close: a.close } : { type: 'unit-cb', id: a.id, on: a.on };
+    const cmd = { type: 'sw', bay: a.bay, dev: a.dev, close: a.close };
     const res = this.process.command(cmd);
     this.selection = null;
     if (!res.ok) {
@@ -219,6 +233,12 @@ export class Scada {
 
   trainerUnitTrip(id) {
     const ok = this.process.tripUnit(id);
+    if (ok) { this.process.recompute(); this.refresh(); }
+    return ok;
+  }
+
+  trainerBusFault(station, n) {
+    const ok = this.process.busbarFault(station, n);
     if (ok) { this.process.recompute(); this.refresh(); }
     return ok;
   }

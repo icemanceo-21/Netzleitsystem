@@ -12,7 +12,7 @@ export function lookAhead(net, topo, t0Min, inputsFor, hours = 24) {
     const inputs = inputsFor(t, h > 0);
     const res = evaluate(net, topo, inputs);
     const m = maxLoading(res);
-    const ca = contingencyAnalysis(net, topo, inputs, res);
+    const ca = contingencyAnalysis(net, topo, inputs, res, { units: false, bars: false });
     const branchOutages = ca.filter(c => c.kind !== 'unit');
     const w = branchOutages[0] || { maxLoading: 0, outage: null, worstBranch: null };
     let load = 0;
