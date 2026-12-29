@@ -1,1 +1,1 @@
-{"type":"module","name":"leitsystem","private":true,"scripts":{"test":"node --test test/core.test.js"}}
+{"type":"module","name":"leitsystem","private":true,"scripts":{"test":"node --test test/core.test.js test/iec104.test.js","start":"node server/start.js","sim":"node sim/simulator.js","gateway":"node server/gateway.js"}}

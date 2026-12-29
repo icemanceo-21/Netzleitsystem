@@ -19,10 +19,11 @@ export const LIMITS = {
 };
 
 export class Scada {
-  constructor({ operator = 'Schaltingenieur 1' } = {}) {
+  // process: Prozessanbindung. Ohne Angabe läuft der eingebaute Simulator.
+  constructor({ operator = 'Schaltingenieur 1', process = null } = {}) {
     this.net = NET;
     this.operator = operator;
-    this.process = new GridProcess(NET);
+    this.process = process || new GridProcess(NET);
     this.events = [];       // Ereignisprotokoll, neueste zuerst
     this.switchLog = [];    // Schaltprotokoll, neueste zuerst
     this.lockout = new Set();
@@ -34,7 +35,7 @@ export class Scada {
     this.lookaheadHour = -1;
     this.alarms = new AlarmEngine(e => this.log(e.type === 'quittiert' ? 'Quittierung' : 'Alarm',
       `${e.type === 'kommt' ? 'KOMMT' : e.type === 'geht' ? 'GEHT' : 'QUITTIERT'}  ${e.station ? e.station + ': ' : ''}${e.text}`, e.prio));
-    this.log('System', 'Leitsystem gestartet. Prozessanbindung: Simulator.', 3);
+    this.log('System', `Leitsystem gestartet. Prozessanbindung: ${this.process.label || 'eingebauter Simulator'}.`, 3);
     this.refresh();
   }
 
@@ -51,7 +52,7 @@ export class Scada {
         this.selection = null;
       }
     }
-    if (this.sequence && this.sequence.auto && !this.sequence.halt && !this.sequence.done) this.sequenceStep();
+    if (this.sequence && this.sequence.auto && !this.sequence.halt && !this.sequence.done && !this.sequence.busy) this.sequenceStep();
     this.process.step(this.speed * realDt, realDt);
     this.lookaheadAge += realDt;
     this.refresh();
@@ -132,6 +133,9 @@ export class Scada {
       const lost = s.load[b.id] - s.served[b.id];
       if (lost > 0.5) out.push({ key: 'lost:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Versorgungsunterbrechung: ${lost.toFixed(0)} MW Last unversorgt` });
     }
+    if (s.links) for (const b of NET.buses) {
+      if (!s.links[b.id]) out.push({ key: 'link:' + b.id, prio: 1, station: b.name, ref: b.id, text: 'Fernwirkverbindung gestört, Werte der Station sind nicht aktuell' });
+    }
     const df = Math.abs(s.freq - 50);
     if (on('ff', L.fAlarm, df, 0.02)) out.push({ key: 'ff', prio: 1, station: 'Netz', text: `Frequenzabweichung ${s.freq.toFixed(3)} Hz` });
     else if (on('f', L.fWarn, df, 0.02)) out.push({ key: 'f', prio: 2, station: 'Netz', text: `Frequenz außerhalb Normalband: ${s.freq.toFixed(3)} Hz` });
@@ -144,6 +148,11 @@ export class Scada {
       out.push({ key: 'n1', prio: 2, station: 'Netz', text: `(n-1)-Sicherheit verletzt in ${viol.length} Ausfallvariante${viol.length > 1 ? 'n' : ''}. Kritisch: Ausfall ${w.name} führt zu ${what}` });
     }
     return out;
+  }
+
+  setSpeed(v) {
+    this.speed = v;
+    if (this.process.setSpeed) this.process.setSpeed(v);
   }
 
   // ---- Alarme ----
@@ -177,9 +186,10 @@ export class Scada {
   }
 
   // override = true: Warnungen wurden vom Bediener ausdrücklich bestätigt
-  operate(override = false) {
+  async operate(override = false) {
     const sel = this.selection;
     if (!sel) return { ok: false, error: 'Keine Anwahl aktiv.' };
+    if (sel.busy) return { ok: false, error: 'Der Befehl läuft bereits.' };
     const check = this.check(sel.action); // unmittelbar vor der Ausführung erneut prüfen
     const text = describeAction(sel.action);
     if (check.blocked.length) {
@@ -194,10 +204,13 @@ export class Scada {
     }
     const a = sel.action;
     const cmd = { type: 'sw', bay: a.bay, dev: a.dev, close: a.close };
-    const res = this.process.command(cmd);
-    this.selection = null;
+    sel.busy = true;
+    sel.remaining = Math.max(sel.remaining, 15); // Anwahl läuft während der Befehlsausgabe nicht ab
+    const res = await this.process.command(cmd);
+    if (this.selection === sel) this.selection = null;
     if (!res.ok) {
-      this.log('Schaltung', `Befehl abgelehnt: ${text} (${res.error})`, 2);
+      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: res.error });
+      this.log('Schaltung', `Befehl nicht ausgeführt: ${text} (${res.error})`, 2);
       return res;
     }
     const note = check.warnings.length ? 'Mit Bestätigung trotz Warnung: ' + check.warnings.join(' ') : '';
@@ -230,9 +243,10 @@ export class Scada {
   }
 
   // Führt den nächsten Schritt aus. override = Warnung des Schritts wurde bestätigt.
-  sequenceStep(override = false) {
+  async sequenceStep(override = false) {
     const q = this.sequence;
     if (!q || q.done) return { ok: false, error: 'Keine Schaltfolge aktiv.' };
+    if (q.busy) return { ok: false, error: 'Der laufende Schritt ist noch nicht abgeschlossen.' };
     if (!q.started) { q.started = true; this.log('Schaltung', `Schaltfolge gestartet: ${q.title} (${q.steps.length} Schritte)`); }
     const st = q.steps[q.pos], a = st.action;
     const text = describeAction(a), tag = `Schaltfolge „${q.title}“, Schritt ${q.pos + 1} von ${q.steps.length}`;
@@ -252,8 +266,15 @@ export class Scada {
         this.log('Schaltung', `Schaltfolge angehalten, Warnung bei: ${text}`, 2);
         return { ok: false, error: 'Warnung muss bestätigt werden.' };
       }
-      const res = this.process.command({ type: 'sw', bay: a.bay, dev: a.dev, close: a.close });
-      if (!res.ok) { st.status = 'gesperrt'; q.halt = { type: 'blocked', reasons: [res.error] }; q.auto = false; return res; }
+      q.busy = true; st.status = 'läuft';
+      const res = await this.process.command({ type: 'sw', bay: a.bay, dev: a.dev, close: a.close });
+      q.busy = false;
+      if (this.sequence !== q) return { ok: false, error: 'Schaltfolge wurde abgebrochen.' };
+      if (!res.ok) {
+        st.status = 'gesperrt'; q.halt = { type: 'blocked', reasons: [res.error] }; q.auto = false;
+        this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: `${tag}. ${res.error}` });
+        return res;
+      }
       st.status = 'erledigt';
       st.note = check.warnings.length ? 'mit Bestätigung trotz Warnung' : '';
       this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note: tag + (check.warnings.length ? '. Mit Bestätigung trotz Warnung: ' + check.warnings.join(' ') : '') });
@@ -280,14 +301,14 @@ export class Scada {
   }
 
   // ---- Erzeugung: Betriebsart und Sollwert ----
-  setUnit(id, mode, setpoint) {
+  async setUnit(id, mode, setpoint) {
     const u = unitById[id];
     if (mode === 'hand') {
       if (!isFinite(setpoint)) return { ok: false, error: 'Bitte zuerst einen Sollwert in MW eintragen.' };
       const lo = u.pMin, hi = u.pMax;
       if (setpoint < lo || setpoint > hi) return { ok: false, error: `Sollwert außerhalb ${lo} bis ${hi} MW.` };
     }
-    const res = this.process.command({ type: 'unit-set', id, mode, setpoint });
+    const res = await this.process.command({ type: 'unit-set', id, mode, setpoint });
     if (res.ok) {
       const text = mode === 'hand' ? `Sollwert ${u.name}: ${setpoint.toFixed(0)} MW (Handbetrieb)` : `${u.name}: zurück in Fahrplanbetrieb`;
       this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note: '' });

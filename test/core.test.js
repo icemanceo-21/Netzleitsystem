@@ -9,7 +9,7 @@ import { contingencyAnalysis } from '../js/security.js';
 import { AlarmEngine } from '../js/alarms.js';
 import { Scada } from '../js/scada.js';
 
-test('Lastfluss: Zwei-Knoten-Netz erfüllt die Leistungsbilanz', () => {
+test('Lastfluss: Zwei-Knoten-Netz erfüllt die Leistungsbilanz', async () => {
   const buses = [
     { id: 'A', p: 0, q: 0, vSet: 1.0, regulating: true, slackRank: 1 },
     { id: 'B', p: -100, q: -30, vSet: 1.0 },
@@ -25,7 +25,7 @@ test('Lastfluss: Zwei-Knoten-Netz erfüllt die Leistungsbilanz', () => {
   assert.ok(Math.abs(r.buses.A.pInj - (100 + r.losses)) < 1e-3);
 });
 
-test('Lastfluss: Insel ohne Erzeugung ist spannungslos', () => {
+test('Lastfluss: Insel ohne Erzeugung ist spannungslos', async () => {
   const buses = [
     { id: 'A', p: 0, q: 0, vSet: 1.0, regulating: true, slackRank: 1 },
     { id: 'B', p: -50, q: 0 },
@@ -36,7 +36,7 @@ test('Lastfluss: Insel ohne Erzeugung ist spannungslos', () => {
   assert.equal(r.buses.A.energized, true);
 });
 
-test('Netzmodell: Grundfall konvergiert über den ganzen Tag ohne Überlast', () => {
+test('Netzmodell: Grundfall konvergiert über den ganzen Tag ohne Überlast', async () => {
   const topo = initialTopology();
   for (let h = 0; h < 24; h++) {
     const inp = inputsAt(NET, h * 60);
@@ -51,7 +51,7 @@ test('Netzmodell: Grundfall konvergiert über den ganzen Tag ohne Überlast', ()
   }
 });
 
-test('Einsatz: Handsollwert begrenzt Windpark, Fahrplaneinheiten gleichen aus', () => {
+test('Einsatz: Handsollwert begrenzt Windpark, Fahrplaneinheiten gleichen aus', async () => {
   const topo = initialTopology();
   const inp = inputsAt(NET, 0);
   const a = dispatch(NET, topo, inp);
@@ -69,7 +69,7 @@ function stubTopology() {
   return topo;
 }
 
-test('Schaltprüfung: Freischalten der letzten Verbindung warnt vor Versorgungsunterbrechung', () => {
+test('Schaltprüfung: Freischalten der letzten Verbindung warnt vor Versorgungsunterbrechung', async () => {
   const topo = stubTopology();
   const inp = inputsAt(NET, 600);
   const base = evaluate(NET, topo, inp);
@@ -78,24 +78,24 @@ test('Schaltprüfung: Freischalten der letzten Verbindung warnt vor Versorgungsu
   assert.ok(c.warnings.some(w => w.includes('Versorgungsunterbrechung')));
 });
 
-test('Schaltprüfung: Einschalten nach Schutzauslösung ist bis zur Quittierung gesperrt', () => {
+test('Schaltprüfung: Einschalten nach Schutzauslösung ist bis zur Quittierung gesperrt', async () => {
   const s = new Scada();
   s.speed = 0;
   s.trainerLineFault('L08');
   assert.equal(s.snap.branches.L08.inService, false);
   s.select({ kind: 'sw', bay: 'L08:from', dev: 'q0', close: true });
-  assert.equal(s.operate().ok, false);
+  assert.equal((await s.operate()).ok, false);
   s.ack('trip:L08');
   s.select({ kind: 'sw', bay: 'L08:from', dev: 'q0', close: true });
-  assert.equal(s.operate(true).ok, true);
+  assert.equal((await s.operate(true)).ok, true);
   s.select({ kind: 'sw', bay: 'L08:to', dev: 'q0', close: true });
-  const r = s.operate(true);
+  const r = await s.operate(true);
   assert.equal(r.ok, true, r.error);
   assert.equal(s.snap.branches.L08.inService, true);
   assert.ok(s.switchLog.length >= 3);
 });
 
-test('Ausfallrechnung liefert je Zweig ein Ergebnis und erkennt Stichanbindung', () => {
+test('Ausfallrechnung liefert je Zweig ein Ergebnis und erkennt Stichanbindung', async () => {
   const topo = stubTopology();
   const inp = inputsAt(NET, 600);
   const base = evaluate(NET, topo, inp);
@@ -106,7 +106,7 @@ test('Ausfallrechnung liefert je Zweig ein Ergebnis und erkennt Stichanbindung',
   assert.equal(ca[0].outage, 'L16');
 });
 
-test('Topologie: geöffnete Kupplung trennt die Sammelschienen, Ergebnis bleibt lösbar', () => {
+test('Topologie: geöffnete Kupplung trennt die Sammelschienen, Ergebnis bleibt lösbar', async () => {
   const topo = initialTopology();
   assert.equal(stationTied(topo, 'MST'), true);
   topo.bays['K:MST'].q0 = false;
@@ -119,7 +119,7 @@ test('Topologie: geöffnete Kupplung trennt die Sammelschienen, Ergebnis bleibt 
   assert.equal(r.lostLoad, 0);
 });
 
-test('Feldverriegelung: Trenner nicht unter Last, Sammelschienenwechsel nur mit Kupplung', () => {
+test('Feldverriegelung: Trenner nicht unter Last, Sammelschienenwechsel nur mit Kupplung', async () => {
   const topo = initialTopology();
   const bay = bayById['L08:from']; // liegt auf einer Sammelschiene, Q0 ein
   const on = topo.bays[bay.id].q1 ? 'q1' : 'q2', off = on === 'q1' ? 'q2' : 'q1';
@@ -137,7 +137,7 @@ test('Feldverriegelung: Trenner nicht unter Last, Sammelschienenwechsel nur mit 
   assert.ok(interlocks(topo, bay, on, true).length > 0);
 });
 
-test('Feldverriegelung: Freischalten und Erden einer Leitung in der richtigen Reihenfolge', () => {
+test('Feldverriegelung: Freischalten und Erden einer Leitung in der richtigen Reihenfolge', async () => {
   const topo = initialTopology();
   const a = bayById['L08:from'], b = bayById['L08:to'];
   assert.ok(interlocks(topo, a, 'q9', false).length > 0, 'Q9 nicht unter Last');
@@ -156,7 +156,7 @@ test('Feldverriegelung: Freischalten und Erden einer Leitung in der richtigen Re
   assert.ok(interlocks(topo, a, 'q9', true).length > 0, 'Q9 nicht einlegen bei geschlossenem Q8');
 });
 
-test('Sammelschienenfehler: Schutz löst die Felder der Schiene aus, andere Schiene bleibt in Betrieb', () => {
+test('Sammelschienenfehler: Schutz löst die Felder der Schiene aus, andere Schiene bleibt in Betrieb', async () => {
   const s = new Scada();
   s.speed = 0;
   assert.ok(s.trainerBusFault('MST', 1));
@@ -172,7 +172,7 @@ test('Sammelschienenfehler: Schutz löst die Felder der Schiene aus, andere Schi
   assert.ok(c.blocked.length > 0, bay);
 });
 
-test('Alarmverarbeitung: kommt, geht, quittieren', () => {
+test('Alarmverarbeitung: kommt, geht, quittieren', async () => {
   const ev = [];
   const a = new AlarmEngine(e => ev.push(e.type));
   a.update([{ key: 'x', prio: 1, station: 'S', text: 't' }], 1);
@@ -184,7 +184,7 @@ test('Alarmverarbeitung: kommt, geht, quittieren', () => {
   assert.deepEqual(ev, ['kommt', 'geht', 'quittiert']);
 });
 
-test('Leitsystem: ein simulierter Tag läuft ohne Fehler durch', () => {
+test('Leitsystem: ein simulierter Tag läuft ohne Fehler durch', async () => {
   const s = new Scada();
   s.speed = 15;
   for (let i = 0; i < 96; i++) s.tick(1);
@@ -194,7 +194,7 @@ test('Leitsystem: ein simulierter Tag läuft ohne Fehler durch', () => {
   assert.ok(Math.abs(s.snap.freq - 50) < 0.1);
 });
 
-test('Leitsystem: Kraftwerksausfall erzeugt Alarm und Frequenzeinbruch', () => {
+test('Leitsystem: Kraftwerksausfall erzeugt Alarm und Frequenzeinbruch', async () => {
   const s = new Scada();
   s.speed = 0;
   const before = s.snap.freq;
@@ -204,34 +204,34 @@ test('Leitsystem: Kraftwerksausfall erzeugt Alarm und Frequenzeinbruch', () => {
   assert.equal(s.snap.unitP.G_KWL, 0);
 });
 
-test('Schaltfolge: Leitung freischalten, erden und wieder in Betrieb nehmen', () => {
+test('Schaltfolge: Leitung freischalten, erden und wieder in Betrieb nehmen', async () => {
   const s = new Scada();
   s.speed = 0;
   assert.ok(s.planSequence('isolate', 'L12').ok);
   assert.equal(s.sequence.steps.length, 6);
-  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  while (!s.sequence.done) { const r = await s.sequenceStep(true); assert.ok(r.ok, r.error); }
   const a = s.snap.topo.bays['L12:from'], b = s.snap.topo.bays['L12:to'];
   assert.ok(!a.q0 && !a.q9 && a.q8 && !b.q0 && !b.q9 && b.q8);
   assert.equal(s.planSequence('isolate', 'L12').ok, false, 'Zielzustand schon erreicht');
   assert.ok(s.planSequence('restore', 'L12').ok);
-  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  while (!s.sequence.done) { const r = await s.sequenceStep(true); assert.ok(r.ok, r.error); }
   assert.equal(s.snap.branches.L12.inService, true);
   assert.equal(s.snap.topo.bays['L12:from'].q8, false);
 });
 
-test('Schaltfolge: Sammelschiene freimachen ohne Versorgungsunterbrechung, danach Normalschaltzustand', () => {
+test('Schaltfolge: Sammelschiene freimachen ohne Versorgungsunterbrechung, danach Normalschaltzustand', async () => {
   const s = new Scada();
   s.speed = 0;
   assert.ok(s.planSequence('clear', 'MST', 1).ok);
   assert.ok(Math.abs(s.sequence.preview.lostLoad) < 1);
-  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  while (!s.sequence.done) { const r = await s.sequenceStep(true); assert.ok(r.ok, r.error); }
   const bays = s.snap.topo.bays;
   assert.ok(Object.keys(bays).filter(k => k.endsWith(':MST') || k.includes('MST')).length > 0);
   assert.equal(NET.bays.filter(b => b.station === 'MST').some(b => bays[b.id].q1), false);
   assert.equal(s.snap.totals.lostLoad, 0);
   assert.equal(s.snap.st.MST.bars[1].energized, false);
   assert.ok(s.planSequence('normalize', 'MST').ok);
-  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  while (!s.sequence.done) { const r = await s.sequenceStep(true); assert.ok(r.ok, r.error); }
   for (const b of NET.bays.filter(x => x.station === 'MST' && x.kind !== 'coupler')) {
     assert.equal(bays[b.id]['q' + b.bar], true, b.id);
     assert.equal(bays[b.id]['q' + (3 - b.bar)], false, b.id);
@@ -239,28 +239,28 @@ test('Schaltfolge: Sammelschiene freimachen ohne Versorgungsunterbrechung, danac
   assert.equal(s.snap.st.MST.tied, true);
 });
 
-test('Schaltfolge: hält bei verriegeltem Schritt an', () => {
+test('Schaltfolge: hält bei verriegeltem Schritt an', async () => {
   const s = new Scada();
   s.speed = 0;
   s.trainerLineFault('L12');
   assert.ok(s.planSequence('restore', 'L12').ok);
-  const r = s.sequenceStep(true);
+  const r = await s.sequenceStep(true);
   assert.equal(r.ok, false);
   assert.equal(s.sequence.halt.type, 'blocked');
   s.ack('trip:L12');
-  while (!s.sequence.done) { const x = s.sequenceStep(true); assert.ok(x.ok, x.error); }
+  while (!s.sequence.done) { const x = await s.sequenceStep(true); assert.ok(x.ok, x.error); }
   assert.equal(s.snap.branches.L12.inService, true);
 });
 
-test('Schaltfolge: Sammelschienenwechsel bei offener Kupplung schaltet das Feld kurz ab', () => {
+test('Schaltfolge: Sammelschienenwechsel bei offener Kupplung schaltet das Feld kurz ab', async () => {
   const s = new Scada();
   s.speed = 0;
   s.select({ kind: 'sw', bay: 'K:MST', dev: 'q0', close: false });
-  assert.ok(s.operate(true).ok);
+  assert.ok((await s.operate(true)).ok);
   const before = s.snap.topo.bays['L12:from'].q1;
   assert.ok(s.planSequence('transfer', 'L12:from').ok);
   assert.equal(s.sequence.steps.length, 4);
-  while (!s.sequence.done) { const x = s.sequenceStep(true); assert.ok(x.ok, x.error); }
+  while (!s.sequence.done) { const x = await s.sequenceStep(true); assert.ok(x.ok, x.error); }
   assert.notEqual(s.snap.topo.bays['L12:from'].q1, before);
   assert.equal(s.snap.branches.L12.inService, true);
 });

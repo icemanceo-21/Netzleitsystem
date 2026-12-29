@@ -278,3 +278,6 @@ figcaption { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .steps li.cur { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--accent); } .steps li.cur .mk { color: var(--accent); }
 .steps li.blk { box-shadow: inset 3px 0 0 var(--crit); } .steps li.blk .mk { color: var(--crit); }
 .steps li.wrn { box-shadow: inset 3px 0 0 var(--warn); } .steps li.wrn .mk { color: var(--warn); }
+
+.mono { font-family: var(--mono); font-size: 12px; }
+code { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: 3px; }

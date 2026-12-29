@@ -33,6 +33,40 @@ Kein Build-Schritt, keine Abhängigkeiten: reine ES-Module im Browser.
 Das Leitsystem spricht nur über `measurements()`, `command()` und `drainEvents()` mit dem Prozess
 (`js/process.js`). Eine echte Anbindung (IEC 60870-5-104, IEC 61850) ersetzt genau diese Klasse.
 
+## Fernwirkanbindung IEC 60870-5-104
+
+Das Leitsystem kann statt mit dem eingebauten Simulator über das Fernwirkprotokoll IEC 60870-5-104 arbeiten.
+
+```bash
+npm start
+```
+
+Danach `http://127.0.0.1:8080` öffnen. Der Befehl startet zwei Programme, die über TCP miteinander sprechen:
+
+- **Stationssimulator** (`sim/simulator.js`): rechnet das Netz und stellt jede der 12 Stationen als eigene 104-Unterstation bereit (Ports 2404 bis 2415, gemeinsame Adresse 1 bis 12).
+- **Gateway** (`server/gateway.js`): 104-Zentrale mit einer Verbindung je Station. Liefert die Bedienoberfläche aus und reicht Prozessabbild und Befehle an den Browser weiter.
+
+Getrennt starten: `npm run sim` und `npm run gateway`.
+
+| Datei | Inhalt |
+|---|---|
+| `iec104/codec.js` | APCI-Rahmen (I, S, U) und ASDUs kodieren und dekodieren |
+| `iec104/connection.js` | Folgenummern, Quittierung (k = 12, w = 8), Zeitüberwachung t1 bis t3, STARTDT, Testrahmen |
+| `iec104/points.js` | Datenpunktliste: 593 Meldungen und Messwerte, 340 Befehle |
+| `sim/simulator.js` | Unterstationen und Trainer-Schnittstelle |
+| `server/master.js` | Zentrale: Generalabfrage, Prozessabbild, Befehle |
+| `js/remote.js` | Prozessanbindung im Browser, gleiche Schnittstelle wie `js/process.js` |
+
+Umgesetzter Umfang:
+
+- Melderichtung: Doppelmeldungen (Schaltgeräte), Einzelmeldungen (Schutz, Betriebsart), Messwerte als Gleitkommazahl; spontan mit Zeitstempel (Typ 30, 31, 36), in der Generalabfrage ohne (Typ 1, 3, 13).
+- Befehlsrichtung: Doppelbefehl mit Anwahl und Ausführung (Typ 46), Sollwert (Typ 50), Einzelbefehl (Typ 45), Generalabfrage (Typ 100).
+- Die Station prüft ihre Feldverriegelung selbst und lehnt Befehle negativ ab. Das Leitsystem wartet nach jedem Befehl auf die Stellungsrückmeldung.
+- Fällt eine Verbindung aus, meldet das Leitsystem einen Alarm, weist Befehle an die Station ab und fragt nach dem Wiederaufbau alle Werte neu ab. Im Reiter „Fernwirktechnik“ lassen sich Verbindungen zum Üben unterbrechen.
+- Schaltprüfung und Ausfallrechnung rechnen im Leitsystem mit den gemessenen Einspeisungen und Lasten im gemeldeten Schaltzustand.
+
+Grenzen: keine Verschlüsselung oder Anmeldung (IEC 62351), keine redundanten Verbindungen, keine Zeitsynchronisation, keine Zählwerte, keine Kennzeichnung veralteter Werte je Datenpunkt. Gateway und Simulator lauschen nur auf 127.0.0.1. Gegen Geräte oder Simulatoren anderer Hersteller wurde nicht getestet.
+
 ## Stationsmodell
 
 Jede Station hat eine Doppelsammelschiene (SS1, SS2) mit Kupplung. Geräte je Feld:

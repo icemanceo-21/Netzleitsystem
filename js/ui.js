@@ -10,8 +10,13 @@ import { isViolation } from './security.js';
 import { Diagram } from './diagram.js';
 import { lineChart } from './charts.js';
 
-const scada = new Scada();
-const ui = { tab: 'netz', station: 'MST', sel: null, pointerDown: false, logFilter: 'alle', toast: null, chartKey: '' };
+import { RemoteProcess } from './remote.js';
+
+// Am Gateway (IEC 60870-5-104) kommt der Prozess über die Fernwirktechnik, sonst läuft der eingebaute Simulator
+const REMOTE = document.querySelector('meta[name="leitsystem-mode"]')?.content === 'iec104';
+const scada = new Scada({ process: REMOTE ? await RemoteProcess.connect() : null });
+if (REMOTE) { const b = document.getElementById('mode-badge'); b.textContent = 'IEC 60870-5-104, Stationssimulator'; b.title = 'Prozessdaten kommen per Fernwirkprotokoll vom Stationssimulator'; }
+const ui = { tab: 'netz', station: 'MST', fw: null, fwAt: 0, sel: null, pointerDown: false, logFilter: 'alle', toast: null, chartKey: '' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const fmt = (v, d = 0) => Number(v).toLocaleString('de-DE', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -67,6 +72,7 @@ function renderHeader() {
     kpi(t.exchange >= 0 ? 'Import' : 'Export', fmt(Math.abs(t.exchange)), 'MW') +
     kpi('Netzverluste', fmt(t.losses), 'MW') +
     (t.lostLoad > 1 ? kpi('Unversorgt', fmt(t.lostLoad), 'MW', 'crit') : '') +
+    (s.links ? (() => { const n = Object.values(s.links).filter(Boolean).length, all = NET.buses.length; return kpi('Fernwirk', `${n}/${all}`, 'Stationen', n < all ? 'crit' : ''); })() : '') +
     `<div class="kpi state ${viol ? 'warn' : 'ok'}"><span>Netzsicherheit</span><b>${viol ? '(n-1) verletzt' : '(n-1) sicher'}</b></div>`);
   $('clock').textContent = fmtT(s.tMin);
   document.querySelectorAll('[data-act="speed"]').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.v) === scada.speed)));
@@ -208,7 +214,7 @@ function sideSequence() {
     : q.halt ? `<span class="pill ${q.halt.type === 'blocked' ? 'crit' : 'warnp'}">Angehalten bei Schritt ${q.pos + 1}</span>`
       : q.auto ? '<span class="pill ok">Läuft automatisch</span>'
         : q.started ? `<span class="pill off">Schritt ${q.pos + 1} von ${q.steps.length} steht an</span>` : '<span class="pill off">Geplant, noch nicht gestartet</span>';
-  const mark = { erledigt: '✓', 'übersprungen': '–', gesperrt: '✕', Warnung: '!', offen: '' };
+  const mark = { erledigt: '✓', 'übersprungen': '–', gesperrt: '✕', Warnung: '!', 'läuft': '…', offen: '' };
   const steps = q.steps.map((st, i) => {
     const cur = i === q.pos && !q.done;
     const cls = st.status === 'erledigt' || st.status === 'übersprungen' ? 'done' : st.status === 'gesperrt' ? 'blk' : st.status === 'Warnung' ? 'wrn' : cur ? 'cur' : '';
@@ -218,7 +224,7 @@ function sideSequence() {
   const halt = !q.halt ? '' : `<div class="box ${q.halt.type === 'blocked' ? 'crit' : 'warn'}"><b>${q.halt.type === 'blocked' ? 'Schritt verriegelt' : 'Warnung aus der Schaltprüfung'}</b><ul>${q.halt.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul></div>
     ${q.halt.type === 'warn' ? '<label class="check"><input type="checkbox" id="seq-override"> Warnung gelesen, Schritt trotzdem ausführen</label>' : '<p class="note">Ursache beheben, dann den Schritt erneut ausführen.</p>'}`;
   const buttons = q.done ? '<button class="btn primary" data-act="seq-close">Schließen</button>'
-    : `<button class="btn primary" data-act="seq-step">${q.halt ? 'Schritt erneut ausführen' : 'Nächsten Schritt ausführen'}</button>
+    : `<button class="btn primary" data-act="seq-step" ${q.busy ? 'disabled' : ''}>${q.busy ? 'Schritt läuft …' : q.halt ? 'Schritt erneut ausführen' : 'Nächsten Schritt ausführen'}</button>
        ${q.auto ? '<button class="btn" data-act="seq-auto" data-v="0">Anhalten</button>' : '<button class="btn" data-act="seq-auto" data-v="1">Alle Schritte ausführen</button>'}
        <button class="btn" data-act="seq-close">${q.started ? 'Schaltfolge abbrechen' : 'Verwerfen'}</button>`;
   return `<p class="eyebrow">Schaltfolge</p><h2>${esc(q.title)}</h2><p style="margin:8px 0">${state}</p>
@@ -351,6 +357,29 @@ function tabStation() {
     <div class="scroll station-scroll" data-scroll="st">${stationSvg(id, s, scada.lockout)}</div>`;
 }
 
+function tabTelecontrol() {
+  if (!REMOTE) {
+    return `<div class="pane-head"><h2>Fernwirktechnik</h2>
+      <p class="note">Diese Ansicht läuft mit dem eingebauten Simulator, ohne Fernwirkprotokoll. Für die Anbindung über IEC 60870-5-104 das Projekt lokal mit <code>npm start</code> starten und <code>http://127.0.0.1:8080</code> öffnen: Dann kommen alle Prozessdaten über je eine 104-Verbindung pro Station, und Befehle laufen mit Anwahl und Ausführung über das Protokoll.</p></div>`;
+  }
+  if (Date.now() - ui.fwAt > 1500) {
+    ui.fwAt = Date.now();
+    fetch('api/status').then(r => r.json()).then(j => { ui.fw = j; }).catch(() => { ui.fw = null; });
+  }
+  const fw = ui.fw;
+  if (!fw) return '<div class="pane-head"><h2>Fernwirktechnik</h2><p class="note">Status wird vom Gateway geladen …</p></div>';
+  const rows = fw.links.map(l => `<tr><td>${esc(busById[l.station].name)}</td><td class="num">${l.ca}</td><td class="num">${esc(l.host)}:${l.port}</td>
+    <td>${l.up && l.interrogated ? '<span class="chip okc">verbunden</span>' : l.up ? '<span class="chip p2">Generalabfrage läuft</span>' : '<span class="chip p1">gestört</span>'}</td>
+    <td class="num">${fmt(l.rxI)}</td><td class="num">${fmt(l.txI)}</td>
+    <td><button class="btn small" data-act="fw-link" data-id="${l.station}" data-v="${l.up ? 0 : 1}">${l.up ? 'Trennen' : 'Verbinden'}</button></td></tr>`).join('');
+  const tele = fw.telegrams.slice().reverse().map(t => `<tr><td class="num">${new Date(t.at).toLocaleTimeString('de-DE')}</td><td>${esc(busById[t.station].name)}</td><td>${t.dir === 'tx' ? 'Befehlsrichtung' : 'Melderichtung'}</td><td class="mono">${esc(t.text)}</td></tr>`).join('');
+  return `<div class="logs">
+    <section><h2>Verbindungen zu den Stationen</h2><p class="note">Je Station eine IEC-60870-5-104-Verbindung. ${fw.points} Datenpunkte im Prozessabbild.</p>
+      <div class="scroll" data-scroll="fwl"><table class="tbl"><thead><tr><th>Station</th><th class="num">CA</th><th class="num">Adresse</th><th>Zustand</th><th class="num">Empfangen</th><th class="num">Gesendet</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>
+    <section><h2>Telegramme</h2><p class="note">Meldungen und Befehle der letzten Zeit, neueste zuerst. Der Messwertstrom ist ausgeblendet.</p>
+      <div class="scroll" data-scroll="fwt"><table class="tbl"><thead><tr><th>Zeit</th><th>Station</th><th>Richtung</th><th>Telegramm</th></tr></thead><tbody>${tele}</tbody></table></div></section></div>`;
+}
+
 function tabLogs() {
   const cats = ['alle', 'Alarm', 'Schaltung', 'Befehl', 'Quittierung', 'System'];
   const ev = scada.events.filter(e => ui.logFilter === 'alle' || e.cat === ui.logFilter).slice(0, 200);
@@ -397,7 +426,7 @@ function renderTab() {
   document.querySelectorAll('[data-act="tab"]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.v === ui.tab)));
   if (ui.tab === 'netz') return;
   const html = ui.tab === 'sicherheit' ? tabSecurity() : ui.tab === 'station' ? tabStation() : ui.tab === 'prognose' ? tabForecast()
-    : ui.tab === 'erzeugung' ? tabGeneration() : ui.tab === 'protokolle' ? tabLogs() : tabTrainer();
+    : ui.tab === 'erzeugung' ? tabGeneration() : ui.tab === 'protokolle' ? tabLogs() : ui.tab === 'fernwirk' ? tabTelecontrol() : tabTrainer();
   if (ui.tab === 'prognose') {
     // Diagramme nicht bei jedem Zyklus neu aufbauen
     const stamp = scada.lookahead[0].t + ':' + scada.lookahead.map(h => Math.round(h.n1Loading) + '/' + Math.round(h.maxLoading)).join(',');
@@ -425,9 +454,9 @@ function renderDialog() {
     <table class="kv"><tr><th>Höchste Auslastung vorher</th><td>${fmt(a.before)} %</td></tr>
       <tr><th>Höchste Auslastung nachher</th><td><b class="${loadCls(a.maxLoading)}">${fmt(a.maxLoading)} %</b>${a.worstBranch ? ' auf ' + esc(branchName(branchById[a.worstBranch])) : ''}</td></tr></table>
     ${!blocked && c.warnings.length ? '<label class="check"><input type="checkbox" id="dlg-override"> Warnung gelesen, Schaltung trotzdem ausführen</label>' : ''}
-    <div class="dlg-foot"><span class="muted">Anwahl läuft ab in ${Math.max(0, Math.ceil(sel.remaining))} s</span>
-      <button class="btn" data-act="op-cancel">Abbrechen</button>
-      <button class="btn primary" data-act="op-exec" ${blocked ? 'disabled' : ''}>Schaltung ausführen</button></div></div>`);
+    <div class="dlg-foot"><span class="muted">${sel.busy ? 'Warte auf Rückmeldung der Station' : `Anwahl läuft ab in ${Math.max(0, Math.ceil(sel.remaining))} s`}</span>
+      <button class="btn" data-act="op-cancel" ${sel.busy ? 'disabled' : ''}>Abbrechen</button>
+      <button class="btn primary" data-act="op-exec" ${blocked || sel.busy ? 'disabled' : ''}>${sel.busy ? 'Befehl läuft …' : 'Schaltung ausführen'}</button></div></div>`);
 }
 
 function renderAll(force = false) {
@@ -464,7 +493,7 @@ document.addEventListener('click', e => {
   const d = t.dataset;
   switch (d.act) {
     case 'tab': ui.tab = d.v; break;
-    case 'speed': scada.speed = Number(d.v); break;
+    case 'speed': scada.setSpeed(Number(d.v)); break;
     case 'pick': ui.sel = { type: d.type, id: d.id }; if (window.innerWidth > 900) { /* Auswahl bleibt im Reiter sichtbar */ } break;
     case 'pick-none': ui.sel = null; break;
     case 'pick-ref': {
@@ -483,9 +512,12 @@ document.addEventListener('click', e => {
     }
     case 'seq-step': {
       const ov = $('seq-override');
-      const r = scada.sequenceStep(!!(ov && ov.checked));
-      if (!r.ok && scada.sequence && scada.sequence.halt && scada.sequence.halt.type === 'blocked') toast('Schritt verriegelt: ' + r.error, 'crit');
-      else if (scada.sequence && scada.sequence.done) toast('Schaltfolge abgeschlossen', 'ok');
+      scada.sequenceStep(!!(ov && ov.checked)).then(r => {
+        const q = scada.sequence;
+        if (!r.ok && q && q.halt && q.halt.type === 'blocked') toast('Schritt nicht ausgeführt: ' + r.error, 'crit');
+        else if (q && q.done) toast('Schaltfolge abgeschlossen', 'ok');
+        renderAll(true);
+      });
       break;
     }
     case 'seq-auto': scada.sequenceAuto(d.v === '1'); break;
@@ -494,23 +526,33 @@ document.addEventListener('click', e => {
     case 'op-exec': {
       const ov = $('dlg-override');
       const what = describeAction(scada.selection.action);
-      const r = scada.operate(!!(ov && ov.checked));
-      if (r.ok) toast('Ausgeführt: ' + what, 'ok'); else toast(r.error, 'crit');
+      scada.operate(!!(ov && ov.checked)).then(r => {
+        if (r.ok) toast('Ausgeführt: ' + what, 'ok'); else toast(r.error, 'crit');
+        renderAll(true);
+      });
       break;
     }
     case 'ack': scada.ack(d.key); break;
     case 'ack-all': scada.ackAll(); break;
     case 'unit-hand': {
       const v = parseFloat($(d.input).value);
-      const r = scada.setUnit(d.id, 'hand', v);
-      if (r.ok) toast(`Sollwert gesendet: ${unitById[d.id].name}, ${fmt(v)} MW`, 'ok'); else toast(r.error, 'crit');
+      scada.setUnit(d.id, 'hand', v).then(r => {
+        if (r.ok) toast(`Sollwert gesendet: ${unitById[d.id].name}, ${fmt(v)} MW`, 'ok'); else toast(r.error, 'crit');
+        renderAll(true);
+      });
       break;
     }
-    case 'unit-auto': scada.setUnit(d.id, 'auto'); toast(`${unitById[d.id].name} läuft wieder im Fahrplanbetrieb`, 'ok'); break;
+    case 'unit-auto':
+      scada.setUnit(d.id, 'auto').then(r => {
+        toast(r.ok ? `${unitById[d.id].name} läuft wieder im Fahrplanbetrieb` : r.error, r.ok ? 'ok' : 'crit');
+        renderAll(true);
+      });
+      break;
+    case 'fw-link': scada.process.setLink(d.id, d.v === '1'); toast(`Fernwirkverbindung ${busById[d.id].name} wird ${d.v === '1' ? 'wiederhergestellt' : 'unterbrochen'}`, 'info'); break;
     case 'log-filter': ui.logFilter = d.v; break;
     case 'tr-line': {
       const id = scada.trainerLineFault($('tr-line').value || null);
-      toast(id ? 'Leitungsfehler eingespielt: ' + branchName(branchById[id]) : 'Diese Leitung ist bereits außer Betrieb.', id ? 'info' : 'crit');
+      toast(id ? 'Leitungsfehler eingespielt: ' + (branchById[id] ? branchName(branchById[id]) : 'zufällige Leitung') : 'Diese Leitung ist bereits außer Betrieb.', id ? 'info' : 'crit');
       break;
     }
     case 'tr-unit': {
