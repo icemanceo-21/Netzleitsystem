@@ -10,13 +10,14 @@ import { isViolation } from './security.js';
 import { Diagram } from './diagram.js';
 import { lineChart } from './charts.js';
 
-import { RemoteProcess } from './remote.js';
+import { ScadaClient, api, passwordDialog } from './client.js';
 
-// Am Gateway (IEC 60870-5-104) kommt der Prozess über die Fernwirktechnik, sonst läuft der eingebaute Simulator
-const REMOTE = document.querySelector('meta[name="leitsystem-mode"]')?.content === 'iec104';
-const scada = new Scada({ process: REMOTE ? await RemoteProcess.connect() : null });
-if (REMOTE) { const b = document.getElementById('mode-badge'); b.textContent = 'IEC 60870-5-104, Stationssimulator'; b.title = 'Prozessdaten kommen per Fernwirkprotokoll vom Stationssimulator'; }
-const ui = { tab: 'netz', station: 'MST', fw: null, fwAt: 0, sel: null, pointerDown: false, logFilter: 'alle', toast: null, chartKey: '' };
+// Am Leitsystemserver läuft der Kern zentral und dieser Arbeitsplatz meldet sich an.
+// Ohne Server (Vorschau) läuft der Kern mit dem eingebauten Simulator im Browser.
+const SERVER = document.querySelector('meta[name="leitsystem-mode"]')?.content === 'server';
+const scada = SERVER ? await ScadaClient.connect(document.getElementById('modal')) : new Scada();
+const can = perm => !scada.can || scada.can(perm);
+const ui = { tab: 'netz', station: 'MST', fw: null, fwAt: 0, users: null, arch: { key: 'f', hours: 6, kind: 'alle', q: '', data: null, rows: null, at: 0, more: true }, sel: null, pointerDown: false, logFilter: 'alle', toast: null, chartKey: '' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const fmt = (v, d = 0) => Number(v).toLocaleString('de-DE', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -56,6 +57,16 @@ function renderToast() {
   t.textContent = ui.toast.text;
 }
 
+// Ergebnis einer Bedienhandlung anzeigen: lokal sofort, am Server nach dessen Antwort
+function done(p, okText, kind = 'ok') {
+  return Promise.resolve(p).then(r => {
+    if (r && r.ok === false) toast(r.error || 'Nicht ausgeführt.', 'crit');
+    else if (okText) toast(okText, kind);
+    renderAll(true);
+    return r;
+  });
+}
+
 // ---------- Kopfzeile ----------
 function renderHeader() {
   const s = scada.snap, t = s.totals;
@@ -75,7 +86,17 @@ function renderHeader() {
     (s.links ? (() => { const n = Object.values(s.links).filter(Boolean).length, all = NET.buses.length; return kpi('Fernwirk', `${n}/${all}`, 'Stationen', n < all ? 'crit' : ''); })() : '') +
     `<div class="kpi state ${viol ? 'warn' : 'ok'}"><span>Netzsicherheit</span><b>${viol ? '(n-1) verletzt' : '(n-1) sicher'}</b></div>`);
   $('clock').textContent = fmtT(s.tMin);
-  document.querySelectorAll('[data-act="speed"]').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.v) === scada.speed)));
+  document.querySelectorAll('[data-act="speed"]').forEach(b => { b.setAttribute('aria-pressed', String(Number(b.dataset.v) === scada.speed)); b.disabled = !can('trainer'); });
+  if (SERVER) {
+    const u = scada.user, busy = scada.misc.busy, badge = $('mode-badge');
+    const other = busy.selection && busy.selection !== u.display ? `Befehlsgabe: ${busy.selection}`
+      : busy.sequence && busy.sequence.owner !== u.display ? `Schaltfolge: ${busy.sequence.owner}` : '';
+    badge.textContent = scada.connected ? `Leitsystemserver · ${scada.misc.label}` : 'Verbindung zum Server unterbrochen, Anzeige nicht aktuell';
+    badge.classList.toggle('lost', !scada.connected);
+    setHtml($('user-box'), `<div class="user-id"><b>${esc(u.display)}</b><span>${esc(u.roleName)} · <span title="${esc(scada.misc.online.join(', '))}">${scada.misc.online.length} angemeldet</span></span></div>
+      ${other ? `<span class="chip p2" title="${busy.sequence && !busy.selection ? esc(busy.sequence.title) : 'Ein anderer Arbeitsplatz schaltet gerade'}">${esc(other)}</span>` : ''}
+      <button class="btn small" data-act="pw">Kennwort</button><button class="btn small" data-act="logout">Abmelden</button>`);
+  }
   setHtml($('alarm-count'),
     `<span class="chip p1 ${c[1] ? '' : 'zero'}">${c[1]} Alarm${c[1] === 1 ? '' : 'e'}</span>` +
     `<span class="chip p2 ${c[2] ? '' : 'zero'}">${c[2]} Warnung${c[2] === 1 ? '' : 'en'}</span>` +
@@ -93,7 +114,7 @@ function renderAlarms() {
       <td>${esc(a.station || '')}</td>
       <td class="msg">${a.ref ? `<button class="link" data-act="pick-ref" data-id="${a.ref}">${esc(a.text)}</button>` : esc(a.text)}</td>
       <td>${a.active ? 'steht an' : 'gegangen ' + hhmm(a.tGo)}</td>
-      <td class="act">${a.acked ? '<span class="muted">quittiert</span>' : `<button class="btn small" data-act="ack" data-key="${esc(a.key)}">Quittieren</button>`}</td>
+      <td class="act">${a.acked ? '<span class="muted">quittiert</span>' : can('operate') ? `<button class="btn small" data-act="ack" data-key="${esc(a.key)}">Quittieren</button>` : '<span class="muted">unquittiert</span>'}</td>
     </tr>`).join('');
   setHtml($('alarm-body'), list.length
     ? `<table class="tbl alarms"><thead><tr><th>Priorität</th><th>Zeit</th><th>Station</th><th>Meldung</th><th>Zustand</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
@@ -358,26 +379,117 @@ function tabStation() {
 }
 
 function tabTelecontrol() {
-  if (!REMOTE) {
+  if (!scada.telecontrol) {
     return `<div class="pane-head"><h2>Fernwirktechnik</h2>
-      <p class="note">Diese Ansicht läuft mit dem eingebauten Simulator, ohne Fernwirkprotokoll. Für die Anbindung über IEC 60870-5-104 das Projekt lokal mit <code>npm start</code> starten und <code>http://127.0.0.1:8080</code> öffnen: Dann kommen alle Prozessdaten über je eine 104-Verbindung pro Station, und Befehle laufen mit Anwahl und Ausführung über das Protokoll.</p></div>`;
+      <p class="note">Diese Ansicht läuft mit dem eingebauten Simulator, ohne Fernwirkprotokoll und ohne Server. Für den Betrieb mit Leitsystemserver das Projekt lokal mit <code>npm start</code> starten, <code>http://127.0.0.1:8080</code> öffnen und anmelden: Dann kommen alle Prozessdaten über je eine IEC-60870-5-104-Verbindung pro Station, mehrere Arbeitsplätze arbeiten gemeinsam, und Messwerte und Protokolle werden archiviert.</p></div>`;
   }
   if (Date.now() - ui.fwAt > 1500) {
     ui.fwAt = Date.now();
-    fetch('api/status').then(r => r.json()).then(j => { ui.fw = j; }).catch(() => { ui.fw = null; });
+    api('api/telecontrol').then(j => { ui.fw = j.ok && j.links ? j : null; });
   }
   const fw = ui.fw;
-  if (!fw) return '<div class="pane-head"><h2>Fernwirktechnik</h2><p class="note">Status wird vom Gateway geladen …</p></div>';
+  if (!fw) return '<div class="pane-head"><h2>Fernwirktechnik</h2><p class="note">Status wird vom Server geladen …</p></div>';
   const rows = fw.links.map(l => `<tr><td>${esc(busById[l.station].name)}</td><td class="num">${l.ca}</td><td class="num">${esc(l.host)}:${l.port}</td>
     <td>${l.up && l.interrogated ? '<span class="chip okc">verbunden</span>' : l.up ? '<span class="chip p2">Generalabfrage läuft</span>' : '<span class="chip p1">gestört</span>'}</td>
     <td class="num">${fmt(l.rxI)}</td><td class="num">${fmt(l.txI)}</td>
-    <td><button class="btn small" data-act="fw-link" data-id="${l.station}" data-v="${l.up ? 0 : 1}">${l.up ? 'Trennen' : 'Verbinden'}</button></td></tr>`).join('');
+    <td>${can('trainer') ? `<button class="btn small" data-act="fw-link" data-id="${l.station}" data-v="${l.up ? 0 : 1}">${l.up ? 'Trennen' : 'Verbinden'}</button>` : ''}</td></tr>`).join('');
   const tele = fw.telegrams.slice().reverse().map(t => `<tr><td class="num">${new Date(t.at).toLocaleTimeString('de-DE')}</td><td>${esc(busById[t.station].name)}</td><td>${t.dir === 'tx' ? 'Befehlsrichtung' : 'Melderichtung'}</td><td class="mono">${esc(t.text)}</td></tr>`).join('');
   return `<div class="logs">
     <section><h2>Verbindungen zu den Stationen</h2><p class="note">Je Station eine IEC-60870-5-104-Verbindung. ${fw.points} Datenpunkte im Prozessabbild.</p>
       <div class="scroll" data-scroll="fwl"><table class="tbl"><thead><tr><th>Station</th><th class="num">CA</th><th class="num">Adresse</th><th>Zustand</th><th class="num">Empfangen</th><th class="num">Gesendet</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>
     <section><h2>Telegramme</h2><p class="note">Meldungen und Befehle der letzten Zeit, neueste zuerst. Der Messwertstrom ist ausgeblendet.</p>
       <div class="scroll" data-scroll="fwt"><table class="tbl"><thead><tr><th>Zeit</th><th>Station</th><th>Richtung</th><th>Telegramm</th></tr></thead><tbody>${tele}</tbody></table></div></section></div>`;
+}
+
+// ---------- Archiv ----------
+const ARCH = [
+  ['Netz', [['f', 'Frequenz', 'Hz'], ['load,gen', 'Netzlast und Erzeugung', 'MW'], ['res', 'Einspeisung aus Wind und PV', 'MW'], ['losses', 'Netzverluste', 'MW'], ['lost', 'Unversorgte Last', 'MW']]],
+  ['Auslastung der Zweige', NET.branches.map(b => ['ld|' + b.id, branchName(b), '%'])],
+  ['Spannung der Stationen', NET.buses.map(b => ['u|' + b.id, b.name, 'kV'])],
+  ['Wirkleistung der Einheiten', NET.units.map(u => ['g|' + u.id, u.name, 'MW'])],
+];
+const archDef = key => { for (const [, list] of ARCH) for (const d of list) if (d[0] === key) return { keys: d[0], name: d[1], unit: d[2] }; return archDef('f'); };
+const JKIND = { event: 'Ereignis', switch: 'Schaltung', audit: 'Zugriff' };
+
+function loadArchive(force = false, more = false) {
+  const a = ui.arch;
+  if (!force && Date.now() - a.at < 10000) return;
+  a.at = Date.now();
+  if (!more) api(`api/archive/series?keys=${encodeURIComponent(archDef(a.key).keys)}&hours=${a.hours}`).then(j => { if (j.ok) { a.data = j; a.dataKey = a.key; renderAll(); } });
+  const before = more && a.rows && a.rows.length ? a.rows[a.rows.length - 1].id : '';
+  const n = more ? 0 : Math.max(100, a.rows ? a.rows.length : 0); // beim Auffrischen nur die erste Seite neu laden
+  api(`api/archive/journal?kind=${a.kind}&q=${encodeURIComponent(a.q)}${before ? '&before=' + before : ''}`).then(j => {
+    if (!j.ok) { a.rows = []; a.error = j.error; }
+    else if (more) { a.rows = a.rows.concat(j.rows); a.more = j.rows.length === 100; }
+    else { a.error = null; const old = (a.rows || []).filter(r => j.rows.length && r.id < j.rows[j.rows.length - 1].id); a.rows = n > 100 ? j.rows.concat(old) : j.rows; if (n <= 100) a.more = j.rows.length === 100; }
+    renderAll();
+  });
+}
+
+function tabArchive() {
+  const a = ui.arch, def = archDef(a.key);
+  loadArchive();
+  const opts = ARCH.map(([g, list]) => `<optgroup label="${g}">${list.map(d => `<option value="${d[0]}" ${d[0] === a.key ? 'selected' : ''}>${esc(d[1])}</option>`).join('')}</optgroup>`).join('');
+  const kinds = [['alle', 'Alle'], ['event', 'Ereignisse'], ['switch', 'Schaltungen']].concat(can('users') ? [['audit', 'Zugriffe']] : []);
+  const rows = (a.rows || []).map(r => `<tr><td class="num">${new Date(r.wall).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}<div class="muted">${fmtT(r.t)}</div></td>
+    <td>${JKIND[r.kind]}${r.cat ? ' · ' + esc(r.cat) : ''}</td><td>${esc(r.who || '')}</td>
+    <td>${esc(r.text)}${r.note ? `<div class="muted">${esc(r.note)}</div>` : ''}</td><td>${r.ok === 0 ? '<b class="crit">abgewiesen</b>' : ''}</td></tr>`).join('');
+  return `<div class="logs archive">
+    <section><h2>Messwertarchiv</h2>
+      <div class="scroll" data-scroll="ar"><div class="inline"><select id="arch-key" aria-label="Messgröße">${opts}</select>
+        <div class="filters">${[2, 6, 24, 72].map(h => `<button class="seg" data-act="arch-hours" data-v="${h}" aria-pressed="${a.hours === h}">${h} h</button>`).join('')}</div></div>
+      <figure><figcaption>${esc(def.name)}, letzte ${a.hours} Stunden Prozesszeit</figcaption><div id="ch-arch" class="chart"></div></figure>
+      <p class="note">Gespeichert wird alle 5 Prozessminuten. Bei schnellem Zeitraffer entspricht das wenigen Sekunden.</p></div></section>
+    <section><h2>Journal</h2>
+      <div class="inline"><div class="filters">${kinds.map(([k, n]) => `<button class="seg" data-act="arch-kind" data-v="${k}" aria-pressed="${a.kind === k}">${n}</button>`).join('')}</div>
+        <input id="arch-q" type="search" placeholder="Suchtext, z. B. L08 oder ein Name" aria-label="Journal durchsuchen" maxlength="80"><button class="btn" data-act="arch-search">Suchen</button></div>
+      <div class="scroll" data-scroll="jr">${a.error ? `<p class="empty">${esc(a.error)}</p>` : !a.rows ? '<p class="empty">Journal wird geladen …</p>' : !a.rows.length ? '<p class="empty">Keine Einträge gefunden.</p>'
+    : `<table class="tbl"><thead><tr><th>Uhrzeit, Prozesszeit</th><th>Art</th><th>Bediener</th><th>Eintrag</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      ${a.more ? '<p><button class="btn" data-act="arch-more">Ältere Einträge laden</button></p>' : ''}`}</div></section></div>`;
+}
+
+function drawArchive() {
+  const host = $('ch-arch'), a = ui.arch, d = a.data;
+  if (!host) return;
+  if (!d || a.dataKey !== a.key) { if (!host.firstChild) host.innerHTML = '<p class="empty">Archivwerte werden geladen …</p>'; return; }
+  const stamp = a.key + ':' + a.hours + ':' + d.t.length + ':' + (d.t[d.t.length - 1] || 0) + ':' + $('tab-body').clientWidth;
+  if (host._stamp === stamp && host.firstChild) return;
+  host._stamp = stamp;
+  if (d.t.length < 2) { host.innerHTML = '<p class="empty">Für diesen Zeitraum liegen noch keine Archivwerte vor.</p>'; return; }
+  const css = getComputedStyle(document.documentElement), def = archDef(a.key), keys = def.keys.split(',');
+  const names = keys.length > 1 ? ['Netzlast', 'Erzeugung'] : [def.name];
+  const day = t => `Tag ${Math.floor(t / 1440) + 1}, ${hhmm(t)}`;
+  lineChart(host, {
+    title: def.name, unit: def.unit, labels: d.t.map(hhmm), tips: d.t.map(day), xs: d.t, xFormat: hhmm,
+    fit: def.unit !== '%' && a.key !== 'lost', decimals: def.unit === 'Hz' ? 3 : def.unit === 'kV' ? 1 : 0,
+    threshold: def.unit === '%' ? { value: 100, label: 'Grenze 100 %' } : null, yMax: def.unit === '%' ? 110 : 0,
+    series: keys.map((k, i) => ({ name: names[i], color: css.getPropertyValue(i ? '--s2' : '--s1').trim(), values: d.series[k].map(v => v ?? 0) })),
+  });
+}
+
+// ---------- Benutzerverwaltung ----------
+function loadUsers() { api('api/users').then(j => { if (j.ok) { ui.users = j; renderAll(); } }); }
+
+function tabUsers() {
+  if (!ui.users) { loadUsers(); return '<div class="pane-head"><h2>Benutzer</h2><p class="note">Benutzer werden geladen …</p></div>'; }
+  const { users, roles } = ui.users;
+  const when = t => t ? new Date(t).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : 'noch nie';
+  const rows = users.map(u => `<tr><td class="mono">${esc(u.username)}</td><td>${esc(u.display)}</td><td>${esc(roles[u.role])}</td>
+    <td>${u.active ? (scada.misc.online.includes(u.display) ? '<span class="chip okc">angemeldet</span>' : 'aktiv') : '<span class="chip p1">gesperrt</span>'}</td><td class="num">${when(u.last_login)}</td>
+    <td><button class="btn small" data-act="user-edit" data-id="${esc(u.username)}">Bearbeiten</button></td></tr>`).join('');
+  return `<div class="logs users">
+    <section><h2>Benutzer</h2>
+      <div class="scroll" data-scroll="us"><table class="tbl"><thead><tr><th>Benutzername</th><th>Anzeigename</th><th>Rolle</th><th>Zustand</th><th class="num">Letzte Anmeldung</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>
+    <section><h2>Benutzer anlegen oder ändern</h2>
+      <div class="scroll" data-scroll="uf"><div class="userform">
+        <label>Benutzername<input id="us-name" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32"></label>
+        <label>Anzeigename (erscheint in den Protokollen)<input id="us-display" autocomplete="off" maxlength="60"></label>
+        <label>Rolle<select id="us-role">${Object.entries(roles).map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select></label>
+        <label>Kennwort (mindestens 10 Zeichen; beim Ändern leer lassen, um es zu behalten)<input id="us-pass" type="password" autocomplete="new-password"></label>
+        <label class="check"><input type="checkbox" id="us-active" checked> Konto aktiv</label>
+        <div><button class="btn primary" data-act="user-save">Speichern</button></div>
+      </div>
+      <p class="note">Beobachter sehen alles und bedienen nichts. Schaltingenieure schalten, quittieren und geben Sollwerte vor. Trainer spielen Störungen ein und stellen die Simulationsgeschwindigkeit. Administratoren dürfen alles und verwalten die Benutzer. Wer ein Kennwort vom Administrator erhält, sollte es nach der ersten Anmeldung ändern.</p></div></section></div>`;
 }
 
 function tabLogs() {
@@ -400,7 +512,7 @@ function tabTrainer() {
   const lines = NET.branches.filter(b => b.kind === 'line').map(b => `<option value="${b.id}">${esc(branchName(b))}</option>`).join('');
   const units = NET.units.filter(u => u.type !== 'tie').map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('');
   return `<div class="pane-head"><h2>Trainer: Störungen einspielen</h2>
-    <p class="note">Alle Prozessdaten stammen aus dem eingebauten Simulator. Hier lassen sich Störungen auslösen, um Alarmierung, Schaltprüfung und Netzsicherheitsrechnung zu erproben.</p></div>
+    <p class="note">Alle Prozessdaten stammen aus dem ${SERVER ? 'Stationssimulator' : 'eingebauten Simulator'}. Hier lassen sich Störungen auslösen, um Alarmierung, Schaltprüfung und Netzsicherheitsrechnung zu erproben.</p></div>
     <div class="scroll trainer" data-scroll="tr">
       <section><h3>Leitungsfehler</h3><p>Distanzschutz löst aus, beide Leistungsschalter öffnen.</p>
         <div class="inline"><select id="tr-line" aria-label="Leitung"><option value="">Zufällige Leitung</option>${lines}</select>
@@ -426,7 +538,8 @@ function renderTab() {
   document.querySelectorAll('[data-act="tab"]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.v === ui.tab)));
   if (ui.tab === 'netz') return;
   const html = ui.tab === 'sicherheit' ? tabSecurity() : ui.tab === 'station' ? tabStation() : ui.tab === 'prognose' ? tabForecast()
-    : ui.tab === 'erzeugung' ? tabGeneration() : ui.tab === 'protokolle' ? tabLogs() : ui.tab === 'fernwirk' ? tabTelecontrol() : tabTrainer();
+    : ui.tab === 'erzeugung' ? tabGeneration() : ui.tab === 'protokolle' ? tabLogs() : ui.tab === 'fernwirk' ? tabTelecontrol()
+      : ui.tab === 'archiv' ? tabArchive() : ui.tab === 'benutzer' ? tabUsers() : tabTrainer();
   if (ui.tab === 'prognose') {
     // Diagramme nicht bei jedem Zyklus neu aufbauen
     const stamp = scada.lookahead[0].t + ':' + scada.lookahead.map(h => Math.round(h.n1Loading) + '/' + Math.round(h.maxLoading)).join(',');
@@ -434,6 +547,7 @@ function renderTab() {
     drawCharts();
   } else {
     setHtml(body, html);
+    if (ui.tab === 'archiv') drawArchive();
   }
   body._tab = ui.tab;
 }
@@ -474,7 +588,7 @@ function pick(sel) {
   if (sel && sel.type === 'cb') {
     const bay = sel.id + ':' + sel.end;
     ui.sel = { type: 'branch', id: sel.id };
-    scada.select({ kind: 'sw', bay, dev: 'q0', close: !scada.snap.topo.bays[bay].q0 });
+    done(scada.select({ kind: 'sw', bay, dev: 'q0', close: !scada.snap.topo.bays[bay].q0 }));
   } else {
     ui.sel = sel ? { type: sel.type, id: sel.id } : null;
   }
@@ -493,7 +607,7 @@ document.addEventListener('click', e => {
   const d = t.dataset;
   switch (d.act) {
     case 'tab': ui.tab = d.v; break;
-    case 'speed': scada.setSpeed(Number(d.v)); break;
+    case 'speed': done(scada.setSpeed(Number(d.v))); break;
     case 'pick': ui.sel = { type: d.type, id: d.id }; if (window.innerWidth > 900) { /* Auswahl bleibt im Reiter sichtbar */ } break;
     case 'pick-none': ui.sel = null; break;
     case 'pick-ref': {
@@ -503,26 +617,22 @@ document.addEventListener('click', e => {
       ui.tab = 'netz';
       break;
     }
-    case 'sw': scada.select({ kind: 'sw', bay: d.bay, dev: d.dev, close: !scada.snap.topo.bays[d.bay][d.dev] }); break;
+    case 'sw': done(scada.select({ kind: 'sw', bay: d.bay, dev: d.dev, close: !scada.snap.topo.bays[d.bay][d.dev] })); break;
     case 'station': ui.station = d.id; ui.tab = 'station'; break;
-    case 'seq-plan': {
-      const r = scada.planSequence(d.kind, d.input ? $(d.input).value : d.id, d.n ? Number(d.n) : undefined);
-      if (!r.ok) toast(r.error, 'info');
-      break;
-    }
+    case 'seq-plan': done(scada.planSequence(d.kind, d.input ? $(d.input).value : d.id, d.n ? Number(d.n) : undefined)); break;
     case 'seq-step': {
       const ov = $('seq-override');
       scada.sequenceStep(!!(ov && ov.checked)).then(r => {
         const q = scada.sequence;
-        if (!r.ok && q && q.halt && q.halt.type === 'blocked') toast('Schritt nicht ausgeführt: ' + r.error, 'crit');
+        if (!r.ok && !(q && q.halt && q.halt.type === 'warn')) toast('Schritt nicht ausgeführt: ' + r.error, 'crit');
         else if (q && q.done) toast('Schaltfolge abgeschlossen', 'ok');
         renderAll(true);
       });
       break;
     }
-    case 'seq-auto': scada.sequenceAuto(d.v === '1'); break;
-    case 'seq-close': scada.closeSequence(); break;
-    case 'op-cancel': scada.cancel(); break;
+    case 'seq-auto': done(scada.sequenceAuto(d.v === '1')); break;
+    case 'seq-close': done(scada.closeSequence()); break;
+    case 'op-cancel': done(scada.cancel()); break;
     case 'op-exec': {
       const ov = $('dlg-override');
       const what = describeAction(scada.selection.action);
@@ -532,8 +642,8 @@ document.addEventListener('click', e => {
       });
       break;
     }
-    case 'ack': scada.ack(d.key); break;
-    case 'ack-all': scada.ackAll(); break;
+    case 'ack': done(scada.ack(d.key)); break;
+    case 'ack-all': done(scada.ackAll()); break;
     case 'unit-hand': {
       const v = parseFloat($(d.input).value);
       scada.setUnit(d.id, 'hand', v).then(r => {
@@ -548,24 +658,57 @@ document.addEventListener('click', e => {
         renderAll(true);
       });
       break;
-    case 'fw-link': scada.process.setLink(d.id, d.v === '1'); toast(`Fernwirkverbindung ${busById[d.id].name} wird ${d.v === '1' ? 'wiederhergestellt' : 'unterbrochen'}`, 'info'); break;
+    case 'fw-link': done(scada.process.setLink(d.id, d.v === '1'), `Fernwirkverbindung ${busById[d.id].name} wird ${d.v === '1' ? 'wiederhergestellt' : 'unterbrochen'}`, 'info'); break;
     case 'log-filter': ui.logFilter = d.v; break;
-    case 'tr-line': {
-      const id = scada.trainerLineFault($('tr-line').value || null);
-      toast(id ? 'Leitungsfehler eingespielt: ' + (branchById[id] ? branchName(branchById[id]) : 'zufällige Leitung') : 'Diese Leitung ist bereits außer Betrieb.', id ? 'info' : 'crit');
+    case 'tr-line':
+      Promise.resolve(scada.trainerLineFault($('tr-line').value || null)).then(id => {
+        if (id && id.ok === false) toast(id.error, 'crit');
+        else toast(id ? 'Leitungsfehler eingespielt: ' + (branchById[id] ? branchName(branchById[id]) : 'zufällige Leitung') : 'Diese Leitung ist bereits außer Betrieb.', id ? 'info' : 'crit');
+        renderAll(true);
+      });
       break;
-    }
     case 'tr-unit': {
       const id = $('tr-unit').value;
-      toast(scada.trainerUnitTrip(id) ? 'Ausfall eingespielt: ' + unitById[id].name : 'Diese Einheit ist bereits vom Netz.', 'info');
+      Promise.resolve(scada.trainerUnitTrip(id)).then(r => {
+        if (r && r.ok === false) toast(r.error, 'crit');
+        else toast(r ? 'Ausfall eingespielt: ' + unitById[id].name : 'Diese Einheit ist bereits vom Netz.', 'info');
+        renderAll(true);
+      });
       break;
     }
     case 'tr-bus': {
       const st = $('tr-bus').value, n = Number($('tr-bar').value);
-      toast(scada.trainerBusFault(st, n) ? `Sammelschienenfehler eingespielt: ${busById[st].name} SS${n}` : 'An dieser Sammelschiene liegt kein eingeschaltetes Feld.', 'info');
+      Promise.resolve(scada.trainerBusFault(st, n)).then(r => {
+        if (r && r.ok === false) toast(r.error, 'crit');
+        else toast(r ? `Sammelschienenfehler eingespielt: ${busById[st].name} SS${n}` : 'An dieser Sammelschiene liegt kein eingeschaltetes Feld.', 'info');
+        renderAll(true);
+      });
       break;
     }
-    case 'tr-storm': scada.trainerStorm(); toast('Sturmfront gestartet. Die Vorschaurechnung berücksichtigt die Warnung.', 'info'); break;
+    case 'tr-storm': done(scada.trainerStorm(), 'Sturmfront gestartet. Die Vorschaurechnung berücksichtigt die Warnung.', 'info'); break;
+    case 'logout': scada.logout(); break;
+    case 'pw': passwordDialog($('modal'), () => toast('Kennwort geändert. Andere Sitzungen dieses Kontos wurden beendet.', 'ok')); break;
+    case 'arch-hours': ui.arch.hours = Number(d.v); ui.arch.data = null; loadArchive(true); break;
+    case 'arch-kind': ui.arch.kind = d.v; ui.arch.rows = null; loadArchive(true); break;
+    case 'arch-search': ui.arch.q = $('arch-q').value.trim(); ui.arch.rows = null; loadArchive(true); break;
+    case 'arch-more': loadArchive(true, true); break;
+    case 'user-edit': {
+      const u = ui.users.users.find(x => x.username === d.id);
+      $('us-name').value = u.username; $('us-display').value = u.display; $('us-role').value = u.role; $('us-active').checked = !!u.active; $('us-pass').value = '';
+      $('us-display').focus();
+      return;
+    }
+    case 'user-save': {
+      const body = { username: $('us-name').value, display: $('us-display').value, role: $('us-role').value, active: $('us-active').checked };
+      if ($('us-pass').value) body.password = $('us-pass').value;
+      api('api/users', body).then(r => {
+        if (!r.ok) { toast(r.error, 'crit'); return; }
+        toast(`Benutzer ${r.username} ${r.created ? 'angelegt' : 'geändert'}`, 'ok');
+        for (const id of ['us-name', 'us-display', 'us-pass']) $(id).value = '';
+        loadUsers();
+      });
+      return;
+    }
     default: return;
   }
   renderAll(true);
@@ -573,11 +716,20 @@ document.addEventListener('click', e => {
 
 document.addEventListener('change', e => {
   if (e.target.id === 'tr-random') scada.process.randomFaults = e.target.checked;
+  if (e.target.id === 'arch-key') { ui.arch.key = e.target.value; ui.arch.data = null; loadArchive(true); renderAll(true); }
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && scada.selection) { scada.cancel(); renderAll(true); }
+  if (e.key === 'Escape' && scada.selection) done(scada.cancel());
+  if (e.key === 'Enter' && e.target.id === 'arch-q') { ui.arch.q = e.target.value.trim(); ui.arch.rows = null; loadArchive(true); }
 });
-window.addEventListener('resize', () => { ui.chartKey = ''; if (ui.tab === 'prognose') drawCharts(); });
+window.addEventListener('resize', () => { ui.chartKey = ''; if (ui.tab === 'prognose') drawCharts(); if (ui.tab === 'archiv') drawArchive(); });
+
+// Reiter nach Betriebsart und Rolle
+document.querySelector('[data-v="archiv"]').hidden = !SERVER;
+document.querySelector('[data-v="benutzer"]').hidden = !(SERVER && can('users'));
+document.querySelector('[data-v="trainer"]').hidden = !can('trainer');
+document.querySelector('[data-act="ack-all"]').hidden = !can('operate');
+if (SERVER) scada.onUpdate = () => renderAll();
 
 renderAll(true);
 setInterval(() => {

@@ -34,7 +34,7 @@ export class Scada {
     this.lookaheadAge = 99;
     this.lookaheadHour = -1;
     this.alarms = new AlarmEngine(e => this.log(e.type === 'quittiert' ? 'Quittierung' : 'Alarm',
-      `${e.type === 'kommt' ? 'KOMMT' : e.type === 'geht' ? 'GEHT' : 'QUITTIERT'}  ${e.station ? e.station + ': ' : ''}${e.text}`, e.prio));
+      `${e.type === 'kommt' ? 'KOMMT' : e.type === 'geht' ? 'GEHT' : 'QUITTIERT'}  ${e.station ? e.station + ': ' : ''}${e.text}${e.type === 'quittiert' && this.actor ? ` (durch ${this.actor})` : ''}`, e.prio));
     this.log('System', `Leitsystem gestartet. Prozessanbindung: ${this.process.label || 'eingebauter Simulator'}.`, 3);
     this.refresh();
   }
@@ -156,14 +156,17 @@ export class Scada {
   }
 
   // ---- Alarme ----
-  ack(key) {
+  // who: Bediener am Arbeitsplatz (Mehrplatzbetrieb). Ohne Angabe gilt der Bediener des Systems.
+  ack(key, who = this.operator) {
     const a = this.alarms.alarms.get(key);
     if (!a) return;
+    this.actor = who;
     if (this.alarms.ack(key, this.process.tMin) && key.startsWith('trip:')) this.lockout.delete(key.slice(5));
+    this.actor = null;
   }
 
-  ackAll() {
-    for (const a of this.alarms.list()) this.ack(a.key);
+  ackAll(who = this.operator) {
+    for (const a of this.alarms.list()) this.ack(a.key, who);
   }
 
   // ---- Schalten: Anwahl, Prüfung, Ausführung ----
@@ -172,28 +175,36 @@ export class Scada {
     return checkSwitching(NET, p.topo, p.inputs, p.result, action, { lockout: this.lockout });
   }
 
-  select(action) {
+  // Es gibt nur eine Anwahl im System: Wer angewählt hat, hält die Befehlsgabe.
+  select(action, who = this.operator) {
+    const cur = this.selection;
+    if (cur && cur.owner !== who) return { ok: false, error: `Befehlsgabe belegt: ${cur.owner} hat bereits ein Schaltgerät angewählt.` };
+    if (cur && cur.busy) return { ok: false, error: 'Der laufende Befehl ist noch nicht abgeschlossen.' };
     const check = this.check(action);
-    this.selection = { action, check, remaining: SELECT_TIMEOUT_S };
-    this.log('Schaltung', `Anwahl: ${describeAction(action)}`);
-    return this.selection;
+    this.selection = { action, check, remaining: SELECT_TIMEOUT_S, owner: who };
+    this.log('Schaltung', `Anwahl: ${describeAction(action)} (${who})`);
+    return { ok: true };
   }
 
-  cancel() {
-    if (!this.selection) return;
-    this.log('Schaltung', `Anwahl abgebrochen: ${describeAction(this.selection.action)}`);
+  cancel(who) {
+    const sel = this.selection;
+    if (!sel || sel.busy) return { ok: false, error: 'Keine Anwahl, die abgebrochen werden kann.' };
+    if (who && sel.owner !== who) return { ok: false, error: `Die Anwahl gehört ${sel.owner}.` };
+    this.log('Schaltung', `Anwahl abgebrochen: ${describeAction(sel.action)}`);
     this.selection = null;
+    return { ok: true };
   }
 
   // override = true: Warnungen wurden vom Bediener ausdrücklich bestätigt
-  async operate(override = false) {
+  async operate(override = false, who) {
     const sel = this.selection;
     if (!sel) return { ok: false, error: 'Keine Anwahl aktiv.' };
+    if (who && sel.owner !== who) return { ok: false, error: `Die Anwahl gehört ${sel.owner}.` };
     if (sel.busy) return { ok: false, error: 'Der Befehl läuft bereits.' };
     const check = this.check(sel.action); // unmittelbar vor der Ausführung erneut prüfen
     const text = describeAction(sel.action);
     if (check.blocked.length) {
-      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: 'Verriegelt: ' + check.blocked[0] });
+      this.switchLog.unshift({ t: this.process.tMin, who: sel.owner, text, ok: false, note: 'Verriegelt: ' + check.blocked[0] });
       this.log('Schaltung', `Verriegelt: ${text}`, 2);
       sel.check = check;
       return { ok: false, error: check.blocked[0] };
@@ -209,12 +220,12 @@ export class Scada {
     const res = await this.process.command(cmd);
     if (this.selection === sel) this.selection = null;
     if (!res.ok) {
-      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: res.error });
+      this.switchLog.unshift({ t: this.process.tMin, who: sel.owner, text, ok: false, note: res.error });
       this.log('Schaltung', `Befehl nicht ausgeführt: ${text} (${res.error})`, 2);
       return res;
     }
     const note = check.warnings.length ? 'Mit Bestätigung trotz Warnung: ' + check.warnings.join(' ') : '';
-    this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note });
+    this.switchLog.unshift({ t: this.process.tMin, who: sel.owner, text, ok: true, note });
     this.log('Schaltung', `Ausgeführt: ${text}`);
     this.lookaheadDirty = true;
     this.refresh();
@@ -224,8 +235,10 @@ export class Scada {
   // ---- Schaltfolgen ----
   // kind: 'isolate' | 'restore' (id = Zweig), 'transfer' (id = Feld),
   //       'clear' (id = Station, n = Schiene), 'couple' | 'normalize' (id = Station)
-  planSequence(kind, id, n) {
-    const p = this.process, topo = p.topo;
+  planSequence(kind, id, n, who = this.operator) {
+    const p = this.process, topo = p.topo, cur = this.sequence;
+    if (cur && !cur.done && cur.owner !== who) return { ok: false, error: `${cur.owner} bearbeitet gerade eine Schaltfolge („${cur.title}“).` };
+    if (cur && cur.busy) return { ok: false, error: 'Der laufende Schritt ist noch nicht abgeschlossen.' };
     const plan = kind === 'isolate' ? SEQ.seqIsolate(topo, id) : kind === 'restore' ? SEQ.seqRestore(topo, id)
       : kind === 'transfer' ? SEQ.seqBayTransfer(topo, id) : kind === 'clear' ? SEQ.seqClearBusbar(topo, id, n)
         : kind === 'couple' ? SEQ.seqCouple(topo, id) : SEQ.seqNormalize(topo, id);
@@ -234,7 +247,7 @@ export class Scada {
     const res = evaluate(NET, plan.final, p.inputs, { fixedP: p.result.unitP, init: p.result.lf.buses });
     const m = maxLoading(res), mb = maxLoading(p.result);
     this.sequence = {
-      title: plan.title,
+      title: plan.title, owner: who,
       steps: plan.steps.map(a => ({ action: a, label: SEQ.stepLabel(a), status: 'offen', note: '' })),
       pos: 0, auto: false, halt: null, done: false, started: false,
       preview: { before: mb.max, after: m.max, worstBranch: m.id, lostLoad: res.lostLoad - p.result.lostLoad, converged: res.lf.converged },
@@ -243,11 +256,12 @@ export class Scada {
   }
 
   // Führt den nächsten Schritt aus. override = Warnung des Schritts wurde bestätigt.
-  async sequenceStep(override = false) {
+  async sequenceStep(override = false, who) {
     const q = this.sequence;
     if (!q || q.done) return { ok: false, error: 'Keine Schaltfolge aktiv.' };
+    if (who && q.owner !== who) return { ok: false, error: `Die Schaltfolge gehört ${q.owner}.` };
     if (q.busy) return { ok: false, error: 'Der laufende Schritt ist noch nicht abgeschlossen.' };
-    if (!q.started) { q.started = true; this.log('Schaltung', `Schaltfolge gestartet: ${q.title} (${q.steps.length} Schritte)`); }
+    if (!q.started) { q.started = true; this.log('Schaltung', `Schaltfolge gestartet: ${q.title} (${q.steps.length} Schritte, ${q.owner})`); }
     const st = q.steps[q.pos], a = st.action;
     const text = describeAction(a), tag = `Schaltfolge „${q.title}“, Schritt ${q.pos + 1} von ${q.steps.length}`;
     q.halt = null;
@@ -257,7 +271,7 @@ export class Scada {
       const check = this.check(a);
       if (check.blocked.length) {
         st.status = 'gesperrt'; q.halt = { type: 'blocked', reasons: check.blocked }; q.auto = false;
-        this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: `${tag}. Verriegelt: ${check.blocked[0]}` });
+        this.switchLog.unshift({ t: this.process.tMin, who: q.owner, text, ok: false, note: `${tag}. Verriegelt: ${check.blocked[0]}` });
         this.log('Schaltung', `Schaltfolge angehalten, Schritt verriegelt: ${text}`, 2);
         return { ok: false, error: check.blocked[0] };
       }
@@ -272,12 +286,12 @@ export class Scada {
       if (this.sequence !== q) return { ok: false, error: 'Schaltfolge wurde abgebrochen.' };
       if (!res.ok) {
         st.status = 'gesperrt'; q.halt = { type: 'blocked', reasons: [res.error] }; q.auto = false;
-        this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: `${tag}. ${res.error}` });
+        this.switchLog.unshift({ t: this.process.tMin, who: q.owner, text, ok: false, note: `${tag}. ${res.error}` });
         return res;
       }
       st.status = 'erledigt';
       st.note = check.warnings.length ? 'mit Bestätigung trotz Warnung' : '';
-      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note: tag + (check.warnings.length ? '. Mit Bestätigung trotz Warnung: ' + check.warnings.join(' ') : '') });
+      this.switchLog.unshift({ t: this.process.tMin, who: q.owner, text, ok: true, note: tag + (check.warnings.length ? '. Mit Bestätigung trotz Warnung: ' + check.warnings.join(' ') : '') });
       this.lookaheadDirty = true;
     }
     q.pos++;
@@ -289,19 +303,26 @@ export class Scada {
     return { ok: true };
   }
 
-  sequenceAuto(on) {
-    if (this.sequence && !this.sequence.done) this.sequence.auto = on;
+  sequenceAuto(on, who) {
+    const q = this.sequence;
+    if (!q || q.done) return { ok: false, error: 'Keine Schaltfolge aktiv.' };
+    if (who && q.owner !== who) return { ok: false, error: `Die Schaltfolge gehört ${q.owner}.` };
+    q.auto = !!on;
+    return { ok: true };
   }
 
-  closeSequence() {
+  closeSequence(who) {
     const q = this.sequence;
-    if (!q) return;
+    if (!q) return { ok: true };
+    if (who && q.owner !== who) return { ok: false, error: `Die Schaltfolge gehört ${q.owner}.` };
+    if (q.busy) return { ok: false, error: 'Der laufende Schritt ist noch nicht abgeschlossen.' };
     if (q.started && !q.done) this.log('Schaltung', `Schaltfolge abgebrochen nach ${q.pos} von ${q.steps.length} Schritten: ${q.title}`, 2);
     this.sequence = null;
+    return { ok: true };
   }
 
   // ---- Erzeugung: Betriebsart und Sollwert ----
-  async setUnit(id, mode, setpoint) {
+  async setUnit(id, mode, setpoint, who = this.operator) {
     const u = unitById[id];
     if (mode === 'hand') {
       if (!isFinite(setpoint)) return { ok: false, error: 'Bitte zuerst einen Sollwert in MW eintragen.' };
@@ -311,7 +332,7 @@ export class Scada {
     const res = await this.process.command({ type: 'unit-set', id, mode, setpoint });
     if (res.ok) {
       const text = mode === 'hand' ? `Sollwert ${u.name}: ${setpoint.toFixed(0)} MW (Handbetrieb)` : `${u.name}: zurück in Fahrplanbetrieb`;
-      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note: '' });
+      this.switchLog.unshift({ t: this.process.tMin, who, text, ok: true, note: '' });
       this.log('Befehl', text);
       this.lookaheadDirty = true;
       this.refresh();

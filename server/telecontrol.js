@@ -1,39 +1,35 @@
-// Prozessanbindung über das Gateway (IEC 60870-5-104). Bietet dem Leitsystemkern dieselbe
-// Schnittstelle wie der eingebaute Simulator: measurements(), command(), drainEvents().
+// Prozessanbindung des Leitsystemservers über die IEC-60870-5-104-Zentrale. Bietet dem
+// Leitsystemkern dieselbe Schnittstelle wie der eingebaute Simulator: measurements(),
+// command(), drainEvents().
 //
 // Das Leitsystem kennt hier nur, was die Fernwirktechnik liefert: Schaltgerätestellungen,
 // Messwerte und Schutzmeldungen. Für Schaltprüfung und Ausfallrechnung rechnet es daraus
 // einen eigenen Lastfluss (gemessene Einspeisungen und Lasten im gemeldeten Schaltzustand).
 
-import { NET, bayById, busById, unitById, branchById, branchName } from './network.js';
-import { initialTopology } from './topology.js';
-import { inputsAt, evaluate } from './gridcalc.js';
+import { NET, bayById, busById, unitById, branchById, branchName } from '../js/network.js';
+import { initialTopology } from '../js/topology.js';
+import { inputsAt, evaluate } from '../js/gridcalc.js';
 
 const FEEDBACK_TIMEOUT_MS = 5000;
 
-export class RemoteProcess {
-  static async connect(base = '') {
-    const p = new RemoteProcess(base);
-    await p.ready;
-    return p;
-  }
-
-  constructor(base = '') {
-    this.label = 'IEC 60870-5-104 über Gateway';
-    this.net = NET; this.base = base;
+export class TelecontrolProcess {
+  // master: IEC-104-Zentrale; simUrl: Trainer-Schnittstelle des Stationssimulators
+  constructor(master, { simUrl = null, pollMs = 300 } = {}) {
+    this.label = 'IEC 60870-5-104';
+    this.net = NET; this.master = master; this.simUrl = simUrl;
     this.tMin = 7 * 60 + 30;
     this.topo = initialTopology();
-    this.points = {}; this.links = {}; this.online = false;
+    this.points = {}; this.links = {}; this.online = true;
     this.events = []; this.demand = {}; this.lastTrip = {};
     this._random = false;
     this.inputs = inputsAt(NET, this.tMin); // Platzhalter bis zur ersten Übertragung
     this.result = evaluate(NET, this.topo, this.inputs);
-    this.ready = new Promise(resolve => { this._ready = resolve; });
-    this.es = new EventSource(base + 'api/events');
-    this.es.onopen = () => { this.online = true; };
-    this.es.onerror = () => { this.online = false; };
-    this.es.onmessage = e => this.onMessage(JSON.parse(e.data));
+    this.onMessage(master.snapshot());
+    this.timer = setInterval(() => this.onMessage(master.drain()), pollMs);
+    this.timer.unref?.();
   }
+
+  close() { clearInterval(this.timer); }
 
   onMessage(m) {
     this.online = true;
@@ -43,7 +39,6 @@ export class RemoteProcess {
     if (m.t > 0) this.tMin = m.t;
     for (const e of m.events) this.onProtection(e);
     this.apply();
-    this._ready();
   }
 
   onProtection(e) {
@@ -162,15 +157,6 @@ export class RemoteProcess {
     };
   }
 
-  async post(path, body) {
-    try {
-      const r = await fetch(this.base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      return await r.json();
-    } catch {
-      return { ok: false, error: 'Gateway nicht erreichbar' };
-    }
-  }
-
   waitFor(pred, ms) {
     return new Promise(resolve => {
       const t0 = Date.now();
@@ -181,23 +167,33 @@ export class RemoteProcess {
 
   // Befehlsrichtung: Befehl absetzen, danach die Rückmeldung aus dem Prozess abwarten
   async command(cmd) {
-    if (cmd.type === 'sw') {
-      const r = await this.post('api/switch', { bay: cmd.bay, dev: cmd.dev, close: cmd.close });
-      if (!r.ok) return r;
-      const ok = await this.waitFor(() => this.topo.bays[cmd.bay][cmd.dev] === cmd.close, FEEDBACK_TIMEOUT_MS);
-      return ok ? { ok: true } : { ok: false, error: 'Stellungsrückmeldung der Station fehlt (Laufzeitüberwachung).' };
-    }
-    if (cmd.type === 'unit-set') {
-      const r = await this.post('api/setpoint', { unit: cmd.id, mode: cmd.mode, value: cmd.setpoint });
-      if (!r.ok) return r;
-      await this.waitFor(() => this.topo.unit[cmd.id].mode === cmd.mode, FEEDBACK_TIMEOUT_MS);
-      return { ok: true };
+    try {
+      if (cmd.type === 'sw') {
+        await this.master.switchCommand(cmd.bay, cmd.dev, cmd.close);
+        const ok = await this.waitFor(() => this.topo.bays[cmd.bay][cmd.dev] === cmd.close, FEEDBACK_TIMEOUT_MS);
+        return ok ? { ok: true } : { ok: false, error: 'Stellungsrückmeldung der Station fehlt (Laufzeitüberwachung).' };
+      }
+      if (cmd.type === 'unit-set') {
+        await this.master.setpoint(cmd.id, cmd.mode, cmd.setpoint);
+        await this.waitFor(() => this.topo.unit[cmd.id].mode === cmd.mode, FEEDBACK_TIMEOUT_MS);
+        return { ok: true };
+      }
+    } catch (e) {
+      return { ok: false, error: e.message };
     }
     return { ok: false, error: 'Unbekannter Befehl' };
   }
 
-  // ---- Trainer: wirkt auf den Stationssimulator hinter dem Gateway ----
-  trainer(cmd) { return this.post('api/trainer', cmd); }
+  // ---- Trainer: wirkt auf den Stationssimulator ----
+  async trainer(cmd) {
+    if (!this.simUrl) return { ok: false, error: 'Kein Stationssimulator angebunden' };
+    try {
+      const r = await fetch(this.simUrl + '/trainer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cmd) });
+      return await r.json();
+    } catch {
+      return { ok: false, error: 'Stationssimulator nicht erreichbar' };
+    }
+  }
   tripBranch(id) { this.trainer({ action: 'line', id }); return true; }
   randomFault() { this.trainer({ action: 'line' }); return 'zufällig'; }
   tripUnit(id) { this.trainer({ action: 'unit', id }); return true; }

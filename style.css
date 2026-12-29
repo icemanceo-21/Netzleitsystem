@@ -281,3 +281,30 @@ figcaption { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 
 .mono { font-family: var(--mono); font-size: 12px; }
 code { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: 3px; }
+
+/* ---------- Server: Anmeldung, Benutzer, Archiv ---------- */
+input[type="text"], input[type="password"], input[type="search"], input:not([type]) { background: var(--bg); border: 1px solid #40536a; border-radius: 4px; padding: 6px 9px; min-width: 0; }
+input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.user-box { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.user-box:empty { display: none; }
+.user-id { display: flex; flex-direction: column; line-height: 1.25; text-align: right; }
+.user-id span { font-size: 12px; color: var(--muted); }
+.sim-badge.lost { color: var(--crit); border-color: var(--crit); }
+#modal { z-index: 20; background: var(--bg); }
+.login { width: min(380px, 100%); }
+.login label, .userform label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.login label input, .userform label input, .userform label select { color: var(--text); font-size: 14px; }
+.userform label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+.form-error { color: var(--crit); font-size: 13px; }
+.userform { display: flex; flex-direction: column; gap: 10px; max-width: 420px; background: var(--panel); border: 1px solid var(--rule); border-radius: 4px; padding: 14px; }
+.archive figure { margin: 0; }
+.archive figcaption { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+.archive #arch-q { flex: 1 1 180px; }
+.archive select { max-width: 100%; }
+.userform { margin-bottom: 10px; }
+@media (min-width: 1100px) {
+  .logs.archive { grid-template-columns: minmax(340px, 2fr) minmax(420px, 3fr); }
+  .logs.users { grid-template-columns: minmax(480px, 3fr) minmax(320px, 2fr); }
+}
+.archive .tbl td { white-space: normal; }
+.archive .tbl td.num { white-space: nowrap; }

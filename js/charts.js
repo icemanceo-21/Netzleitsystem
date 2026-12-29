@@ -9,7 +9,9 @@ function niceMax(v) {
   return 10 * p;
 }
 
-// cfg: { labels: [..], series: [{ name, color, values }], unit, threshold: { value, label }, yMax }
+// cfg: { labels: [..], series: [{ name, color, values }], unit, threshold: { value, label }, yMax,
+//        fit: Achse an den Wertebereich anpassen statt bei 0 beginnen, decimals, tips: Beschriftung im Tooltip,
+//        xs + xFormat: Zahlenwerte für die Zeitachse, wenn die Punkte ungleiche Abstände haben }
 export function lineChart(host, cfg) {
   const W = Math.max(420, host.clientWidth || 700), H = 230;
   const m = { l: 52, r: 96, t: 24, b: 26 };
@@ -17,17 +19,39 @@ export function lineChart(host, cfg) {
   let top = cfg.yMax || 0;
   for (const s of cfg.series) for (const v of s.values) if (v > top) top = v;
   if (cfg.threshold) top = Math.max(top, cfg.threshold.value * 1.05);
-  top = niceMax(top);
-  const x = i => m.l + (W - m.l - m.r) * i / (n - 1);
-  const y = v => m.t + (H - m.t - m.b) * (1 - Math.max(0, v) / top);
+  let lo = 0;
+  for (const s of cfg.series) for (const v of s.values) if (v < lo) lo = v;
+  const dec = cfg.decimals || 0;
+  const num = v => v.toLocaleString('de-DE', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+  if (cfg.fit) {
+    let min = Infinity, max = -Infinity;
+    for (const s of cfg.series) for (const v of s.values) { if (v < min) min = v; if (v > max) max = v; }
+    const unit = Math.pow(10, -dec) * 4, span = Math.max(max - min, unit);
+    const raw = Math.max(span * 1.3 / 4, Math.pow(10, -dec)), p10 = Math.pow(10, Math.floor(Math.log10(raw)));
+    const stepSize = [1, 2, 5, 10].find(k => k * p10 >= raw - 1e-12) * p10;
+    lo = Math.floor((min - span * 0.1) / stepSize) * stepSize;
+    top = lo + 4 * stepSize;
+    while (top < max) top += stepSize;
+  } else {
+    top = niceMax(top || 1);
+    if (lo < 0) lo = -niceMax(-lo);
+  }
+  const xs = cfg.xs, x0 = xs ? xs[0] : 0, x1 = xs ? xs[n - 1] : n - 1;
+  const xAt = v => m.l + (W - m.l - m.r) * (x1 > x0 ? (v - x0) / (x1 - x0) : 0);
+  const x = i => xAt(xs ? xs[i] : i);
+  const y = v => m.t + (H - m.t - m.b) * (1 - (Math.max(lo, v) - lo) / (top - lo));
   let g = '';
   for (let k = 0; k <= 4; k++) {
-    const v = top * k / 4, yy = y(v);
+    const v = lo + (top - lo) * k / 4, yy = y(v);
     g += `<line x1="${m.l}" x2="${W - m.r}" y1="${yy}" y2="${yy}" class="ch-grid"/>`;
-    g += `<text x="${m.l - 8}" y="${yy + 4}" text-anchor="end" class="ch-tick">${fmt(v)}</text>`;
+    g += `<text x="${m.l - 8}" y="${yy + 4}" text-anchor="end" class="ch-tick">${cfg.fit ? num(v) : fmt(v)}</text>`;
+  }
+  if (lo < 0 && !cfg.fit) g += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}" class="ch-grid" style="opacity:1"/>`;
+  if (xs) {
+    for (let k = 0; k <= 6; k++) { const v = x0 + (x1 - x0) * k / 6; g += `<text x="${xAt(v)}" y="${H - 6}" text-anchor="middle" class="ch-tick">${esc(cfg.xFormat(v))}</text>`; }
   }
   const step = Math.ceil(n / 9);
-  for (let i = 0; i < n; i += step) g += `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" class="ch-tick">${esc(cfg.labels[i])}</text>`;
+  for (let i = 0; i < n && !xs; i += step) g += `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" class="ch-tick">${esc(cfg.labels[i])}</text>`;
   if (cfg.threshold) {
     const yy = y(cfg.threshold.value);
     g += `<line x1="${m.l}" x2="${W - m.r}" y1="${yy}" y2="${yy}" class="ch-thr"/>`;
@@ -53,14 +77,15 @@ export function lineChart(host, cfg) {
   const move = ev => {
     const r = svg.getBoundingClientRect();
     const px = (ev.clientX - r.left) * W / r.width;
-    const i = Math.max(0, Math.min(n - 1, Math.round((px - m.l) / (W - m.l - m.r) * (n - 1))));
+    let i = Math.max(0, Math.min(n - 1, Math.round((px - m.l) / (W - m.l - m.r) * (n - 1))));
+    if (xs) { i = 0; for (let k = 1; k < n; k++) if (Math.abs(x(k) - px) < Math.abs(x(i) - px)) i = k; }
     cross.setAttribute('visibility', 'visible');
     cross.querySelector('line').setAttribute('x1', x(i));
     cross.querySelector('line').setAttribute('x2', x(i));
     cross.querySelectorAll('circle').forEach((c, k) => { c.setAttribute('cx', x(i)); c.setAttribute('cy', y(cfg.series[k].values[i])); });
     tip.hidden = false;
-    tip.innerHTML = `<b>${esc(cfg.labels[i])} Uhr</b>` + cfg.series.map(s =>
-      `<div><i style="background:${s.color}"></i>${esc(s.name)}<span>${fmt(s.values[i])} ${esc(cfg.unit)}</span></div>`).join('');
+    tip.innerHTML = `<b>${esc((cfg.tips || cfg.labels)[i])} Uhr</b>` + cfg.series.map(s =>
+      `<div><i style="background:${s.color}"></i>${esc(s.name)}<span>${dec ? num(s.values[i]) : fmt(s.values[i])} ${esc(cfg.unit)}</span></div>`).join('');
     const left = x(i) * r.width / W;
     tip.style.left = Math.min(Math.max(8, left + 12), plot.clientWidth - tip.offsetWidth - 8) + 'px';
   };

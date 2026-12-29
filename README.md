@@ -5,10 +5,31 @@ Netz, Anlagen und Kennwerte sind frei erfunden. Kein Produktivsystem.
 
 ## Starten
 
-    python3 -m http.server 8000     # im Projektordner, dann http://localhost:8000 öffnen
-    npm test                        # Tests des Rechenkerns (Node 20+)
+Es gibt zwei Betriebsarten:
 
-Kein Build-Schritt, keine Abhängigkeiten: reine ES-Module im Browser.
+**Mit Leitsystemserver** (Mehrplatzbetrieb, Anmeldung, Archiv, Fernwirkprotokoll; Node.js 22.13 oder neuer):
+
+```bash
+npm start
+```
+
+Danach `http://127.0.0.1:8080` öffnen. Beim ersten Start legt der Server den Benutzer `admin` an und zeigt dessen Kennwort einmalig in der Konsole.
+
+**Nur im Browser** (ein Arbeitsplatz, eingebauter Simulator, nichts wird gespeichert):
+
+```bash
+python3 -m http.server 8000
+```
+
+Danach `http://localhost:8000` öffnen.
+
+Tests:
+
+```bash
+npm test
+```
+
+Kein Build-Schritt, keine Abhängigkeiten: reine ES-Module, der Server nutzt nur Node-Bordmittel.
 
 ## Aufbau
 
@@ -33,20 +54,56 @@ Kein Build-Schritt, keine Abhängigkeiten: reine ES-Module im Browser.
 Das Leitsystem spricht nur über `measurements()`, `command()` und `drainEvents()` mit dem Prozess
 (`js/process.js`). Eine echte Anbindung (IEC 60870-5-104, IEC 61850) ersetzt genau diese Klasse.
 
+## Leitsystemserver: Mehrplatzbetrieb, Rollen, Archiv
+
+Der Leitsystemkern (`js/scada.js`) läuft einmal zentral im Server. Jeder Arbeitsplatz meldet sich an, erhält den Systemzustand als Datenstrom und setzt Bedienhandlungen als Aufrufe ab. Geprüft und ausgeführt wird immer am Server.
+
+| Datei | Inhalt |
+|---|---|
+| `server/start.js` | Startprogramm: Stationssimulator, 104-Zentrale und Server |
+| `server/app.js` | Server: Anmeldung, Datenstrom, Bedienhandlungen, Archivabfragen |
+| `server/auth.js` | Benutzer, Kennwörter (scrypt), Sitzungen, Rollen |
+| `server/store.js` | Datenhaltung in SQLite: Benutzer, Journal, Messwertarchiv |
+| `server/telecontrol.js` | Prozessanbindung des Kerns an die 104-Zentrale |
+| `js/client.js` | Arbeitsplatz im Browser, gleiche Schnittstelle wie der Kern |
+
+**Rollen**
+
+| Rolle | Darf |
+|---|---|
+| Beobachter | alles sehen, nichts bedienen |
+| Schaltingenieur | schalten, Schaltfolgen fahren, quittieren, Sollwerte vorgeben |
+| Trainer | Störungen einspielen, Simulationsgeschwindigkeit stellen, Fernwirkverbindungen trennen |
+| Administrator | alles, dazu Benutzer verwalten und das Zugriffsprotokoll lesen |
+
+**Mehrplatzbetrieb**
+
+- Alle Arbeitsplätze sehen denselben Zustand: Alarme, Quittierungen, Schaltzustand, Protokolle.
+- Befehlshoheit: Es gibt nur eine Anwahl im System. Wer ein Schaltgerät angewählt hat, sperrt die Anwahl für alle anderen, bis er ausführt, abbricht oder die Anwahl nach 30 Sekunden abläuft. Eine Schaltfolge gehört dem Bediener, der sie geplant hat.
+- Protokolle nennen den Bediener mit seinem Anzeigenamen.
+
+**Archiv** (Datei `data/leitsystem.db`, anderer Ort über `LEITSYSTEM_DB`)
+
+- Messwerte alle 5 Prozessminuten: Frequenz, Leistungsbilanz, Auslastung und Wirkleistung aller Zweige, Spannung aller Stationen, Einspeisung aller Einheiten. Aufbewahrung 90 Tage.
+- Journal: Ereignisprotokoll, Schaltprotokoll und Zugriffsprotokoll (Anmeldungen, Fehlversuche, Bedienhandlungen, Benutzerverwaltung), durchsuchbar im Reiter „Archiv“.
+- Protokolle, Schutzsperren und Benutzer überstehen einen Neustart des Servers.
+
+**Sicherheit, Stand des Prototyps**
+
+- Kennwörter werden mit scrypt und eigenem Salt gespeichert, mindestens 10 Zeichen. Nach 5 Fehlversuchen wird das Konto zeitweise gebremst.
+- Sitzung über ein Cookie (HttpOnly, SameSite=Strict), Ablauf nach 8 Stunden ohne Aktivität, spätestens nach 12 Stunden. Sperren, Rollenwechsel und Kennwortwechsel beenden bestehende Sitzungen.
+- Schreibende Aufrufe werden nur von der eigenen Oberfläche angenommen; alle Eingaben werden am Server geprüft.
+- Der Server lauscht nur auf 127.0.0.1 und spricht kein HTTPS. Für andere Rechner im Netz gehört ein TLS-Proxy davor (dann `HOST` setzen und `COOKIE_SECURE=1`). Ohne das gehen Kennwörter unverschlüsselt über die Leitung.
+- Nicht enthalten: Zwei-Faktor-Anmeldung, Anbindung an ein Verzeichnis (LDAP, Kerberos), Vier-Augen-Freigabe, Zuständigkeitsbereiche je Station, redundante Server.
+
+Umgebungsvariablen: `PORT`, `HOST`, `LEITSYSTEM_DB`, `LEITSYSTEM_ADMIN_PASSWORD` (Kennwort des ersten Administrators), `LEITSYSTEM_SIM=extern` (Stationssimulator läuft getrennt über `npm run sim`), `COOKIE_SECURE`.
+
 ## Fernwirkanbindung IEC 60870-5-104
 
-Das Leitsystem kann statt mit dem eingebauten Simulator über das Fernwirkprotokoll IEC 60870-5-104 arbeiten.
-
-```bash
-npm start
-```
-
-Danach `http://127.0.0.1:8080` öffnen. Der Befehl startet zwei Programme, die über TCP miteinander sprechen:
+Der Server spricht mit dem Prozess über das Fernwirkprotokoll IEC 60870-5-104:
 
 - **Stationssimulator** (`sim/simulator.js`): rechnet das Netz und stellt jede der 12 Stationen als eigene 104-Unterstation bereit (Ports 2404 bis 2415, gemeinsame Adresse 1 bis 12).
-- **Gateway** (`server/gateway.js`): 104-Zentrale mit einer Verbindung je Station. Liefert die Bedienoberfläche aus und reicht Prozessabbild und Befehle an den Browser weiter.
-
-Getrennt starten: `npm run sim` und `npm run gateway`.
+- **Zentrale** (`server/master.js`): eine Verbindung je Station, Generalabfrage, Prozessabbild, Befehle.
 
 | Datei | Inhalt |
 |---|---|
@@ -55,7 +112,7 @@ Getrennt starten: `npm run sim` und `npm run gateway`.
 | `iec104/points.js` | Datenpunktliste: 593 Meldungen und Messwerte, 340 Befehle |
 | `sim/simulator.js` | Unterstationen und Trainer-Schnittstelle |
 | `server/master.js` | Zentrale: Generalabfrage, Prozessabbild, Befehle |
-| `js/remote.js` | Prozessanbindung im Browser, gleiche Schnittstelle wie `js/process.js` |
+| `server/telecontrol.js` | Prozessanbindung des Kerns, gleiche Schnittstelle wie `js/process.js` |
 
 Umgesetzter Umfang:
 
@@ -65,7 +122,7 @@ Umgesetzter Umfang:
 - Fällt eine Verbindung aus, meldet das Leitsystem einen Alarm, weist Befehle an die Station ab und fragt nach dem Wiederaufbau alle Werte neu ab. Im Reiter „Fernwirktechnik“ lassen sich Verbindungen zum Üben unterbrechen.
 - Schaltprüfung und Ausfallrechnung rechnen im Leitsystem mit den gemessenen Einspeisungen und Lasten im gemeldeten Schaltzustand.
 
-Grenzen: keine Verschlüsselung oder Anmeldung (IEC 62351), keine redundanten Verbindungen, keine Zeitsynchronisation, keine Zählwerte, keine Kennzeichnung veralteter Werte je Datenpunkt. Gateway und Simulator lauschen nur auf 127.0.0.1. Gegen Geräte oder Simulatoren anderer Hersteller wurde nicht getestet.
+Grenzen: keine Verschlüsselung oder Anmeldung auf der Fernwirkstrecke (IEC 62351), keine redundanten Verbindungen, keine Zeitsynchronisation, keine Zählwerte, keine Kennzeichnung veralteter Werte je Datenpunkt. Zentrale und Simulator sprechen nur über 127.0.0.1. Gegen Geräte oder Simulatoren anderer Hersteller wurde nicht getestet.
 
 ## Stationsmodell
 

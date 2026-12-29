@@ -26,6 +26,7 @@
       </div>
     </div>
     <div class="kpis" id="kpis"></div>
+    <div class="user-box" id="user-box"></div>
   </header>
 
   <nav class="tabs" role="tablist" aria-label="Ansichten">
@@ -36,7 +37,9 @@
     <button role="tab" data-act="tab" data-v="erzeugung">Erzeugung</button>
     <button role="tab" data-act="tab" data-v="protokolle">Protokolle</button>
     <button role="tab" data-act="tab" data-v="fernwirk">Fernwirktechnik</button>
+    <button role="tab" data-act="tab" data-v="archiv" hidden>Archiv</button>
     <button role="tab" data-act="tab" data-v="trainer">Trainer</button>
+    <button role="tab" data-act="tab" data-v="benutzer" hidden>Benutzer</button>
     <div class="toast" id="toast" role="status" hidden></div>
   </nav>
 
@@ -58,6 +61,7 @@
   </section>
 </div>
 <div class="overlay" id="dialog" hidden></div>
+<div class="overlay" id="modal" hidden></div>
 <script type="module" src="js/ui.js"></script>
 </body>
 </html>
