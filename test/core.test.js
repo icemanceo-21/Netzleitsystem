@@ -203,3 +203,64 @@ test('Leitsystem: Kraftwerksausfall erzeugt Alarm und Frequenzeinbruch', () => {
   assert.ok(s.alarms.list().some(a => a.key === 'trip:G_KWL'));
   assert.equal(s.snap.unitP.G_KWL, 0);
 });
+
+test('Schaltfolge: Leitung freischalten, erden und wieder in Betrieb nehmen', () => {
+  const s = new Scada();
+  s.speed = 0;
+  assert.ok(s.planSequence('isolate', 'L12').ok);
+  assert.equal(s.sequence.steps.length, 6);
+  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  const a = s.snap.topo.bays['L12:from'], b = s.snap.topo.bays['L12:to'];
+  assert.ok(!a.q0 && !a.q9 && a.q8 && !b.q0 && !b.q9 && b.q8);
+  assert.equal(s.planSequence('isolate', 'L12').ok, false, 'Zielzustand schon erreicht');
+  assert.ok(s.planSequence('restore', 'L12').ok);
+  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  assert.equal(s.snap.branches.L12.inService, true);
+  assert.equal(s.snap.topo.bays['L12:from'].q8, false);
+});
+
+test('Schaltfolge: Sammelschiene freimachen ohne Versorgungsunterbrechung, danach Normalschaltzustand', () => {
+  const s = new Scada();
+  s.speed = 0;
+  assert.ok(s.planSequence('clear', 'MST', 1).ok);
+  assert.ok(Math.abs(s.sequence.preview.lostLoad) < 1);
+  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  const bays = s.snap.topo.bays;
+  assert.ok(Object.keys(bays).filter(k => k.endsWith(':MST') || k.includes('MST')).length > 0);
+  assert.equal(NET.bays.filter(b => b.station === 'MST').some(b => bays[b.id].q1), false);
+  assert.equal(s.snap.totals.lostLoad, 0);
+  assert.equal(s.snap.st.MST.bars[1].energized, false);
+  assert.ok(s.planSequence('normalize', 'MST').ok);
+  while (!s.sequence.done) { const r = s.sequenceStep(true); assert.ok(r.ok, r.error); }
+  for (const b of NET.bays.filter(x => x.station === 'MST' && x.kind !== 'coupler')) {
+    assert.equal(bays[b.id]['q' + b.bar], true, b.id);
+    assert.equal(bays[b.id]['q' + (3 - b.bar)], false, b.id);
+  }
+  assert.equal(s.snap.st.MST.tied, true);
+});
+
+test('Schaltfolge: hält bei verriegeltem Schritt an', () => {
+  const s = new Scada();
+  s.speed = 0;
+  s.trainerLineFault('L12');
+  assert.ok(s.planSequence('restore', 'L12').ok);
+  const r = s.sequenceStep(true);
+  assert.equal(r.ok, false);
+  assert.equal(s.sequence.halt.type, 'blocked');
+  s.ack('trip:L12');
+  while (!s.sequence.done) { const x = s.sequenceStep(true); assert.ok(x.ok, x.error); }
+  assert.equal(s.snap.branches.L12.inService, true);
+});
+
+test('Schaltfolge: Sammelschienenwechsel bei offener Kupplung schaltet das Feld kurz ab', () => {
+  const s = new Scada();
+  s.speed = 0;
+  s.select({ kind: 'sw', bay: 'K:MST', dev: 'q0', close: false });
+  assert.ok(s.operate(true).ok);
+  const before = s.snap.topo.bays['L12:from'].q1;
+  assert.ok(s.planSequence('transfer', 'L12:from').ok);
+  assert.equal(s.sequence.steps.length, 4);
+  while (!s.sequence.done) { const x = s.sequenceStep(true); assert.ok(x.ok, x.error); }
+  assert.notEqual(s.snap.topo.bays['L12:from'].q1, before);
+  assert.equal(s.snap.branches.L12.inService, true);
+});

@@ -22,6 +22,7 @@ Kein Build-Schritt, keine Abhängigkeiten: reine ES-Module im Browser.
 | `js/process.js` | Prozesssimulator: ersetzt die Feldebene, inkl. Überlastschutz und Frequenzmodell |
 | `js/alarms.js` | Alarmverarbeitung: kommt/geht, Prioritäten, Quittierung |
 | `js/switching.js` | Schaltprüfung: Feldverriegelung, Synchrocheck, Vorausrechnung |
+| `js/sequences.js` | Schaltfolgen: Freischalten und Erden, Inbetriebnahme, Sammelschienenwechsel, Schiene freimachen |
 | `js/security.js` | (n-1)-Ausfallvariantenrechnung |
 | `js/forecast.js` | 24-Stunden-Vorschaurechnung (Engpassprognose) |
 | `js/scada.js` | Leitsystemkern: Anwahl/Ausführung, Protokolle, Grenzwertüberwachung |

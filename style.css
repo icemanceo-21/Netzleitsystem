@@ -266,3 +266,15 @@ figcaption { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .field .link { font-size: 12px; }
 #netzbild .bus-val.split { fill: var(--warn); }
 #netzbild .load-row.crit { fill: var(--crit); }
+
+/* Schaltfolgen */
+.seqbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.seqbar select { padding: 2px 6px; font-size: 12px; max-width: 260px; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.steps li { display: flex; gap: 8px; align-items: baseline; padding: 5px 6px; font-size: 13px; border-bottom: 1px solid color-mix(in srgb, var(--rule) 60%, transparent); }
+.steps .mk { flex: 0 0 20px; text-align: center; font: 600 12px var(--mono); color: var(--muted); }
+.steps small { display: block; color: var(--muted); font-size: 12px; }
+.steps li.done { color: var(--muted); } .steps li.done .mk { color: var(--ok); }
+.steps li.cur { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--accent); } .steps li.cur .mk { color: var(--accent); }
+.steps li.blk { box-shadow: inset 3px 0 0 var(--crit); } .steps li.blk .mk { color: var(--crit); }
+.steps li.wrn { box-shadow: inset 3px 0 0 var(--warn); } .steps li.wrn .mk { color: var(--warn); }

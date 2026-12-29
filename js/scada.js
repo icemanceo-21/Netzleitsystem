@@ -7,6 +7,8 @@ import { AlarmEngine } from './alarms.js';
 import { checkSwitching, describeAction } from './switching.js';
 import { contingencyAnalysis, isViolation } from './security.js';
 import { barInUse } from './topology.js';
+import { evaluate, maxLoading } from './gridcalc.js';
+import * as SEQ from './sequences.js';
 import { lookAhead } from './forecast.js';
 
 export const SELECT_TIMEOUT_S = 30;
@@ -26,6 +28,7 @@ export class Scada {
     this.lockout = new Set();
     this.speed = 1;         // Simulationsminuten je Echtzeitsekunde
     this.selection = null;
+    this.sequence = null;
     this.lookaheadDirty = true;
     this.lookaheadAge = 99;
     this.lookaheadHour = -1;
@@ -48,6 +51,7 @@ export class Scada {
         this.selection = null;
       }
     }
+    if (this.sequence && this.sequence.auto && !this.sequence.halt && !this.sequence.done) this.sequenceStep();
     this.process.step(this.speed * realDt, realDt);
     this.lookaheadAge += realDt;
     this.refresh();
@@ -202,6 +206,77 @@ export class Scada {
     this.lookaheadDirty = true;
     this.refresh();
     return { ok: true };
+  }
+
+  // ---- Schaltfolgen ----
+  // kind: 'isolate' | 'restore' (id = Zweig), 'transfer' (id = Feld),
+  //       'clear' (id = Station, n = Schiene), 'couple' | 'normalize' (id = Station)
+  planSequence(kind, id, n) {
+    const p = this.process, topo = p.topo;
+    const plan = kind === 'isolate' ? SEQ.seqIsolate(topo, id) : kind === 'restore' ? SEQ.seqRestore(topo, id)
+      : kind === 'transfer' ? SEQ.seqBayTransfer(topo, id) : kind === 'clear' ? SEQ.seqClearBusbar(topo, id, n)
+        : kind === 'couple' ? SEQ.seqCouple(topo, id) : SEQ.seqNormalize(topo, id);
+    if (!plan.steps.length) return { ok: false, error: 'Der Zielzustand ist bereits erreicht.' };
+    // Vorschau: Netzzustand nach der vollständigen Schaltfolge
+    const res = evaluate(NET, plan.final, p.inputs, { fixedP: p.result.unitP, init: p.result.lf.buses });
+    const m = maxLoading(res), mb = maxLoading(p.result);
+    this.sequence = {
+      title: plan.title,
+      steps: plan.steps.map(a => ({ action: a, label: SEQ.stepLabel(a), status: 'offen', note: '' })),
+      pos: 0, auto: false, halt: null, done: false, started: false,
+      preview: { before: mb.max, after: m.max, worstBranch: m.id, lostLoad: res.lostLoad - p.result.lostLoad, converged: res.lf.converged },
+    };
+    return { ok: true };
+  }
+
+  // Führt den nächsten Schritt aus. override = Warnung des Schritts wurde bestätigt.
+  sequenceStep(override = false) {
+    const q = this.sequence;
+    if (!q || q.done) return { ok: false, error: 'Keine Schaltfolge aktiv.' };
+    if (!q.started) { q.started = true; this.log('Schaltung', `Schaltfolge gestartet: ${q.title} (${q.steps.length} Schritte)`); }
+    const st = q.steps[q.pos], a = st.action;
+    const text = describeAction(a), tag = `Schaltfolge „${q.title}“, Schritt ${q.pos + 1} von ${q.steps.length}`;
+    q.halt = null;
+    if (this.process.topo.bays[a.bay][a.dev] === a.close) {
+      st.status = 'übersprungen'; st.note = 'bereits in Zielstellung';
+    } else {
+      const check = this.check(a);
+      if (check.blocked.length) {
+        st.status = 'gesperrt'; q.halt = { type: 'blocked', reasons: check.blocked }; q.auto = false;
+        this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: `${tag}. Verriegelt: ${check.blocked[0]}` });
+        this.log('Schaltung', `Schaltfolge angehalten, Schritt verriegelt: ${text}`, 2);
+        return { ok: false, error: check.blocked[0] };
+      }
+      if (check.warnings.length && !override) {
+        st.status = 'Warnung'; q.halt = { type: 'warn', reasons: check.warnings }; q.auto = false;
+        this.log('Schaltung', `Schaltfolge angehalten, Warnung bei: ${text}`, 2);
+        return { ok: false, error: 'Warnung muss bestätigt werden.' };
+      }
+      const res = this.process.command({ type: 'sw', bay: a.bay, dev: a.dev, close: a.close });
+      if (!res.ok) { st.status = 'gesperrt'; q.halt = { type: 'blocked', reasons: [res.error] }; q.auto = false; return res; }
+      st.status = 'erledigt';
+      st.note = check.warnings.length ? 'mit Bestätigung trotz Warnung' : '';
+      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note: tag + (check.warnings.length ? '. Mit Bestätigung trotz Warnung: ' + check.warnings.join(' ') : '') });
+      this.lookaheadDirty = true;
+    }
+    q.pos++;
+    if (q.pos >= q.steps.length) {
+      q.done = true; q.auto = false;
+      this.log('Schaltung', `Schaltfolge abgeschlossen: ${q.title}`);
+    }
+    this.refresh();
+    return { ok: true };
+  }
+
+  sequenceAuto(on) {
+    if (this.sequence && !this.sequence.done) this.sequence.auto = on;
+  }
+
+  closeSequence() {
+    const q = this.sequence;
+    if (!q) return;
+    if (q.started && !q.done) this.log('Schaltung', `Schaltfolge abgebrochen nach ${q.pos} von ${q.steps.length} Schritten: ${q.title}`, 2);
+    this.sequence = null;
   }
 
   // ---- Erzeugung: Betriebsart und Sollwert ----

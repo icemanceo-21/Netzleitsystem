@@ -2,6 +2,7 @@
 
 import { NET, busById, branchById, unitById, branchName } from './network.js';
 import { unitOn, bayBars, couplerClosed } from './topology.js';
+import { baysOf, bayName } from './network.js';
 import { stationSvg } from './station.js';
 import { Scada, SELECT_TIMEOUT_S } from './scada.js';
 import { describeAction } from './switching.js';
@@ -128,7 +129,10 @@ function sideBranch(id) {
       <tr><th>Verluste</th><td>${fmt(r.pFrom + r.pTo, 1)} MW</td><td></td></tr>
     </table>
     <h3>Schaltfelder</h3>${field('from')}${field('to')}
-    <p class="note">Trenner und Erdungstrenner werden im Stationsbild geschaltet.</p>
+    <h3>Schaltfolgen</h3>
+    <div class="inline"><button class="btn" data-act="seq-plan" data-kind="isolate" data-id="${id}">${br.kind === 'line' ? 'Freischalten und erden' : 'Außer Betrieb nehmen'}</button>
+      <button class="btn" data-act="seq-plan" data-kind="restore" data-id="${id}" ${r.inService ? 'disabled' : ''}>In Betrieb nehmen</button></div>
+    <p class="note">Einzelne Trenner und Erdungstrenner werden im Stationsbild geschaltet.</p>
     ${locked ? '<p class="note crit">Schutzauslösung in der Alarmliste quittieren, dann ist das Einschalten freigegeben.</p>' : ''}
     ${ca ? `<h3>Ausfall dieses Zweigs</h3><p class="note ${isViolation(ca) ? 'warn' : ''}">${ca.lostLoad > 1 ? fmt(ca.lostLoad) + ' MW Last unversorgt. ' : ''}Höchste Auslastung danach: ${fmt(ca.maxLoading)} % auf ${esc(branchName(branchById[ca.worstBranch]))}.</p>` : ''}`;
 }
@@ -198,7 +202,39 @@ function sideOverview() {
     .map(x => `<button class="row-link" data-act="pick" data-type="branch" data-id="${x.b.id}"><span>${esc(branchName(x.b))}</span><b class="${loadCls(x.r.loading)}">${fmt(x.r.loading)} %</b></button>`).join('')}`;
 }
 
+function sideSequence() {
+  const q = scada.sequence, pv = q.preview;
+  const state = q.done ? '<span class="pill ok">Abgeschlossen</span>'
+    : q.halt ? `<span class="pill ${q.halt.type === 'blocked' ? 'crit' : 'warnp'}">Angehalten bei Schritt ${q.pos + 1}</span>`
+      : q.auto ? '<span class="pill ok">Läuft automatisch</span>'
+        : q.started ? `<span class="pill off">Schritt ${q.pos + 1} von ${q.steps.length} steht an</span>` : '<span class="pill off">Geplant, noch nicht gestartet</span>';
+  const mark = { erledigt: '✓', 'übersprungen': '–', gesperrt: '✕', Warnung: '!', offen: '' };
+  const steps = q.steps.map((st, i) => {
+    const cur = i === q.pos && !q.done;
+    const cls = st.status === 'erledigt' || st.status === 'übersprungen' ? 'done' : st.status === 'gesperrt' ? 'blk' : st.status === 'Warnung' ? 'wrn' : cur ? 'cur' : '';
+    return `<li class="${cls}"><span class="mk">${mark[st.status] || (cur ? '▸' : i + 1)}</span><span>${esc(st.label)}${st.note ? `<small>${esc(st.note)}</small>` : ''}</span></li>`;
+  }).join('');
+  const bad = pv.after > 100 && pv.after > pv.before + 0.5 || pv.lostLoad > 1 || !pv.converged;
+  const halt = !q.halt ? '' : `<div class="box ${q.halt.type === 'blocked' ? 'crit' : 'warn'}"><b>${q.halt.type === 'blocked' ? 'Schritt verriegelt' : 'Warnung aus der Schaltprüfung'}</b><ul>${q.halt.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul></div>
+    ${q.halt.type === 'warn' ? '<label class="check"><input type="checkbox" id="seq-override"> Warnung gelesen, Schritt trotzdem ausführen</label>' : '<p class="note">Ursache beheben, dann den Schritt erneut ausführen.</p>'}`;
+  const buttons = q.done ? '<button class="btn primary" data-act="seq-close">Schließen</button>'
+    : `<button class="btn primary" data-act="seq-step">${q.halt ? 'Schritt erneut ausführen' : 'Nächsten Schritt ausführen'}</button>
+       ${q.auto ? '<button class="btn" data-act="seq-auto" data-v="0">Anhalten</button>' : '<button class="btn" data-act="seq-auto" data-v="1">Alle Schritte ausführen</button>'}
+       <button class="btn" data-act="seq-close">${q.started ? 'Schaltfolge abbrechen' : 'Verwerfen'}</button>`;
+  return `<p class="eyebrow">Schaltfolge</p><h2>${esc(q.title)}</h2><p style="margin:8px 0">${state}</p>
+    <h3>Vorschau: Netz nach Abschluss</h3>
+    <table class="kv"><tr><th>Höchste Auslastung jetzt</th><td>${fmt(pv.before)} %</td></tr>
+      <tr><th>nach der Schaltfolge</th><td><b class="${loadCls(pv.after)}">${fmt(pv.after)} %</b></td></tr>
+      <tr><th>Lastausfall</th><td>${pv.lostLoad > 1 ? `<b class="crit">${fmt(pv.lostLoad)} MW</b>` : '0 MW'}</td></tr></table>
+    ${bad ? `<p class="note warn">${!pv.converged ? 'Der Lastfluss nach der Schaltfolge ist nicht lösbar. ' : ''}${pv.after > 100 ? `Überlast erwartet auf ${esc(branchName(branchById[pv.worstBranch]))}. ` : ''}${pv.lostLoad > 1 ? 'Die Schaltfolge unterbricht die Versorgung. ' : ''}</p>` : ''}
+    <h3>Schritte</h3><ol class="steps">${steps}</ol>
+    ${halt}
+    <div class="inline" style="margin-top:12px">${buttons}</div>
+    <p class="note">Jeder Schritt durchläuft die Schaltprüfung. Bei Verriegelung oder Warnung hält die Schaltfolge an.</p>`;
+}
+
 function renderSide() {
+  if (scada.sequence) { setHtml($('side'), sideSequence()); return; }
   const sel = ui.sel;
   const html = !sel ? sideOverview() : sel.type === 'branch' ? sideBranch(sel.id) : sel.type === 'bus' ? sideBus(sel.id) : sideUnit(sel.id);
   setHtml($('side'), (sel ? '<button class="link back" data-act="pick-none">Zur Übersicht</button>' : '') + html);
@@ -305,6 +341,13 @@ function tabStation() {
     <div class="filters wrap">${chips}</div>
     <p>${!view.energized ? '<span class="pill crit">Spannungslos</span>' : view.tied ? '<span class="pill ok">Sammelschienen gekuppelt</span>' : '<span class="pill warnp">Sammelschienen getrennt betrieben</span>'}
       <span class="muted">Schaltgerät anklicken, um die Schalthandlung anzuwählen. Q1/Q2 Sammelschienentrenner, Q0 Leistungsschalter, Q9 Abgangstrenner, Q8 Erdungstrenner. Leistung positiv = aus der Station heraus.</span></p></div>
+    <div class="seqbar"><span class="muted">Schaltfolgen:</span>
+      <select id="st-bay" aria-label="Feld">${baysOf[id].filter(x => x.kind !== 'coupler').map(x => `<option value="${x.id}">${esc(bayName(x).replace(/^Feld /, ''))} (${bayBars(s.topo, x.id)})</option>`).join('')}</select>
+      <button class="btn small" data-act="seq-plan" data-kind="transfer" data-input="st-bay">Feld auf andere Sammelschiene</button>
+      <button class="btn small" data-act="seq-plan" data-kind="clear" data-id="${id}" data-n="1">SS1 freimachen</button>
+      <button class="btn small" data-act="seq-plan" data-kind="clear" data-id="${id}" data-n="2">SS2 freimachen</button>
+      <button class="btn small" data-act="seq-plan" data-kind="couple" data-id="${id}" ${couplerClosed(s.topo, id) ? 'disabled' : ''}>Sammelschienen kuppeln</button>
+      <button class="btn small" data-act="seq-plan" data-kind="normalize" data-id="${id}">Normalschaltzustand</button></div>
     <div class="scroll station-scroll" data-scroll="st">${stationSvg(id, s, scada.lockout)}</div>`;
 }
 
@@ -433,6 +476,20 @@ document.addEventListener('click', e => {
     }
     case 'sw': scada.select({ kind: 'sw', bay: d.bay, dev: d.dev, close: !scada.snap.topo.bays[d.bay][d.dev] }); break;
     case 'station': ui.station = d.id; ui.tab = 'station'; break;
+    case 'seq-plan': {
+      const r = scada.planSequence(d.kind, d.input ? $(d.input).value : d.id, d.n ? Number(d.n) : undefined);
+      if (!r.ok) toast(r.error, 'info');
+      break;
+    }
+    case 'seq-step': {
+      const ov = $('seq-override');
+      const r = scada.sequenceStep(!!(ov && ov.checked));
+      if (!r.ok && scada.sequence && scada.sequence.halt && scada.sequence.halt.type === 'blocked') toast('Schritt verriegelt: ' + r.error, 'crit');
+      else if (scada.sequence && scada.sequence.done) toast('Schaltfolge abgeschlossen', 'ok');
+      break;
+    }
+    case 'seq-auto': scada.sequenceAuto(d.v === '1'); break;
+    case 'seq-close': scada.closeSequence(); break;
     case 'op-cancel': scada.cancel(); break;
     case 'op-exec': {
       const ov = $('dlg-override');
