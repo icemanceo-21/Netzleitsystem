@@ -1,0 +1,446 @@
+// Bedienoberfläche des Leitstands.
+
+import { NET, busById, branchById, unitById, branchName } from './network.js';
+import { Scada, SELECT_TIMEOUT_S } from './scada.js';
+import { describeAction } from './switching.js';
+import { isViolation } from './security.js';
+import { Diagram } from './diagram.js';
+import { lineChart } from './charts.js';
+
+const scada = new Scada();
+const ui = { tab: 'netz', sel: null, pointerDown: false, logFilter: 'alle', toast: null, chartKey: '' };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmt = (v, d = 0) => Number(v).toLocaleString('de-DE', { minimumFractionDigits: d, maximumFractionDigits: d });
+const hhmm = t => { const m = Math.floor(((t % 1440) + 1440) % 1440); return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); };
+const fmtT = t => `Tag ${Math.floor(t / 1440) + 1}, ${hhmm(t)}`;
+const TYPE_NAME = { wind: 'Windpark', pv: 'Photovoltaik', thermal: 'Thermisches Kraftwerk', storage: 'Pumpspeicher', tie: 'Kuppelstelle zum Nachbarnetz' };
+const PRIO = { 1: 'Alarm', 2: 'Warnung', 3: 'Hinweis' };
+const loadCls = v => v >= 100 ? 'crit' : v >= 90 ? 'warn' : 'ok';
+
+// HTML nur ersetzen, wenn es sich geändert hat; Eingaben und Fokus bleiben erhalten
+function setHtml(host, html) {
+  if (host._html === html) return;
+  const keep = {};
+  host.querySelectorAll('input[id],select[id]').forEach(e => { keep[e.id] = e.type === 'checkbox' ? e.checked : e.value; });
+  const active = document.activeElement && host.contains(document.activeElement) ? document.activeElement.id : null;
+  const scroll = [...host.querySelectorAll('[data-scroll]')].map(e => [e.dataset.scroll, e.scrollTop]);
+  host.innerHTML = html;
+  host._html = html;
+  for (const id in keep) {
+    const e = document.getElementById(id);
+    if (!e || !host.contains(e)) continue;
+    if (e.type === 'checkbox') e.checked = keep[id]; else e.value = keep[id];
+  }
+  for (const [k, top] of scroll) { const e = host.querySelector(`[data-scroll="${k}"]`); if (e) e.scrollTop = top; }
+  if (active) { const e = document.getElementById(active); if (e) e.focus(); }
+}
+
+function toast(text, kind = 'info') {
+  ui.toast = { text, kind, ttl: 6 };
+  renderToast();
+}
+function renderToast() {
+  const t = $('toast');
+  if (!ui.toast) { t.hidden = true; return; }
+  t.hidden = false;
+  t.className = 'toast ' + ui.toast.kind;
+  t.textContent = ui.toast.text;
+}
+
+// ---------- Kopfzeile ----------
+function renderHeader() {
+  const s = scada.snap, t = s.totals;
+  const df = Math.abs(s.freq - 50);
+  const viol = scada.n1.filter(isViolation).length;
+  const c = scada.alarms.counts();
+  const share = t.gen > 0 ? 100 * t.res / t.gen : 0;
+  const kpi = (label, value, unit, cls = '') => `<div class="kpi ${cls}"><span>${label}</span><b>${value}<small>${unit}</small></b></div>`;
+  setHtml($('kpis'),
+    kpi('Frequenz', fmt(s.freq, 3), 'Hz', df >= 0.2 ? 'crit' : df >= 0.1 ? 'warn' : '') +
+    kpi('Netzlast', fmt(t.load), 'MW') +
+    kpi('Erzeugung', fmt(t.gen), 'MW') +
+    kpi('Anteil Wind + PV', fmt(share), '%') +
+    kpi(t.exchange >= 0 ? 'Import' : 'Export', fmt(Math.abs(t.exchange)), 'MW') +
+    kpi('Netzverluste', fmt(t.losses), 'MW') +
+    (t.lostLoad > 1 ? kpi('Unversorgt', fmt(t.lostLoad), 'MW', 'crit') : '') +
+    `<div class="kpi state ${viol ? 'warn' : 'ok'}"><span>Netzsicherheit</span><b>${viol ? '(n-1) verletzt' : '(n-1) sicher'}</b></div>`);
+  $('clock').textContent = fmtT(s.tMin);
+  document.querySelectorAll('[data-act="speed"]').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.v) === scada.speed)));
+  setHtml($('alarm-count'),
+    `<span class="chip p1 ${c[1] ? '' : 'zero'}">${c[1]} Alarm${c[1] === 1 ? '' : 'e'}</span>` +
+    `<span class="chip p2 ${c[2] ? '' : 'zero'}">${c[2]} Warnung${c[2] === 1 ? '' : 'en'}</span>` +
+    `<span class="chip p3 ${c[3] ? '' : 'zero'}">${c[3]} Hinweis${c[3] === 1 ? '' : 'e'}</span>` +
+    `<span class="unacked ${c.unacked ? 'on' : ''}">${c.unacked} unquittiert</span>`);
+}
+
+// ---------- Alarmliste ----------
+function renderAlarms() {
+  const list = scada.alarms.list();
+  const rows = list.map(a => `
+    <tr class="p${a.prio} ${a.acked ? 'acked' : 'new'} ${a.active ? '' : 'gone'}">
+      <td><span class="chip p${a.prio}">${PRIO[a.prio]}</span></td>
+      <td class="num">${hhmm(a.tCome)}</td>
+      <td>${esc(a.station || '')}</td>
+      <td class="msg">${a.ref ? `<button class="link" data-act="pick-ref" data-id="${a.ref}">${esc(a.text)}</button>` : esc(a.text)}</td>
+      <td>${a.active ? 'steht an' : 'gegangen ' + hhmm(a.tGo)}</td>
+      <td class="act">${a.acked ? '<span class="muted">quittiert</span>' : `<button class="btn small" data-act="ack" data-key="${esc(a.key)}">Quittieren</button>`}</td>
+    </tr>`).join('');
+  setHtml($('alarm-body'), list.length
+    ? `<table class="tbl alarms"><thead><tr><th>Priorität</th><th>Zeit</th><th>Station</th><th>Meldung</th><th>Zustand</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+    : '<p class="empty">Keine anstehenden Meldungen.</p>');
+}
+
+// ---------- Detailbereich ----------
+function bar(v) {
+  return `<div class="meter ${loadCls(v)}"><i style="width:${Math.min(100, v)}%"></i><span>${fmt(v)} %</span></div>`;
+}
+
+function sideBranch(id) {
+  const br = branchById[id], r = scada.snap.branches[id], cb = scada.snap.topo.cb[id];
+  const locked = scada.lockout.has(id);
+  const ca = scada.n1.find(c => c.outage === id);
+  const status = locked ? '<span class="pill crit">Ausgelöst, Wiedereinschaltung gesperrt</span>'
+    : r.inService ? '<span class="pill ok">In Betrieb</span>' : '<span class="pill off">Außer Betrieb</span>';
+  const field = end => {
+    const st = busById[br[end]].name, on = cb[end];
+    return `<div class="field"><div><b>Feld ${esc(st)}</b><span class="sw ${on ? 'on' : 'offs'}">${on ? 'EIN' : 'AUS'}</span></div>
+      <button class="btn" data-act="cb" data-id="${id}" data-end="${end}">${on ? 'Ausschalten' : 'Einschalten'}</button></div>`;
+  };
+  return `<h2>${esc(branchName(br))}</h2>
+    <p class="sub">${br.kind === 'trafo' ? 'Kuppeltransformator 380/220 kV' : br.vn + '-kV-Freileitung, ' + br.km + ' km'}, Grenzleistung ${fmt(br.rate)} MVA</p>
+    <p>${status}</p>
+    <h3>Auslastung</h3>${bar(r.loading)}
+    <table class="kv">
+      <tr><th>${esc(busById[br.from].name)}</th><td>${fmt(r.pFrom)} MW</td><td>${fmt(r.qFrom)} Mvar</td></tr>
+      <tr><th>${esc(busById[br.to].name)}</th><td>${fmt(r.pTo)} MW</td><td>${fmt(r.qTo)} Mvar</td></tr>
+      <tr><th>Verluste</th><td>${fmt(r.pFrom + r.pTo, 1)} MW</td><td></td></tr>
+    </table>
+    <h3>Leistungsschalter</h3>${field('from')}${field('to')}
+    ${locked ? '<p class="note crit">Schutzauslösung in der Alarmliste quittieren, dann ist das Einschalten freigegeben.</p>' : ''}
+    ${ca ? `<h3>Ausfall dieses Zweigs</h3><p class="note ${isViolation(ca) ? 'warn' : ''}">${ca.lostLoad > 1 ? fmt(ca.lostLoad) + ' MW Last unversorgt. ' : ''}Höchste Auslastung danach: ${fmt(ca.maxLoading)} % auf ${esc(branchName(branchById[ca.worstBranch]))}.</p>` : ''}`;
+}
+
+function sideBus(id) {
+  const b = busById[id], r = scada.snap.buses[id], s = scada.snap;
+  const brs = NET.branches.filter(x => x.from === id || x.to === id);
+  const units = NET.units.filter(u => u.bus === id);
+  return `<h2>Station ${esc(b.name)}</h2>
+    <p class="sub">${b.vn}-kV-Schaltanlage${b.shuntMvar ? ', Kompensation ' + b.shuntMvar + ' Mvar' : ''}</p>
+    <p>${r.energized ? '<span class="pill ok">Unter Spannung</span>' : '<span class="pill crit">Spannungslos</span>'}</p>
+    <table class="kv">
+      <tr><th>Spannung</th><td>${r.energized ? fmt(r.v * b.vn, 1) + ' kV' : '0 kV'}</td><td>${fmt(r.v * 100, 1)} %</td></tr>
+      <tr><th>Winkel</th><td>${fmt(r.ang * 180 / Math.PI, 1)}°</td><td></td></tr>
+      <tr><th>Last</th><td>${fmt(s.load[id])} MW</td><td>${r.energized ? 'versorgt' : 'unversorgt'}</td></tr>
+    </table>
+    ${units.length ? '<h3>Einspeisung</h3>' + units.map(u => `<button class="row-link" data-act="pick" data-type="unit" data-id="${u.id}"><span>${esc(u.name)}</span><b>${fmt(s.unitP[u.id])} MW</b></button>`).join('') : ''}
+    <h3>Abgänge</h3>
+    ${brs.map(x => { const q = s.branches[x.id]; return `<button class="row-link" data-act="pick" data-type="branch" data-id="${x.id}"><span>${esc(branchName(x))}</span><b class="${q.inService ? loadCls(q.loading) : 'offt'}">${q.inService ? fmt(q.loading) + ' %' : 'AUS'}</b></button>`; }).join('')}`;
+}
+
+function sideUnit(id) {
+  const u = unitById[id], st = scada.snap.topo.unit[id], s = scada.snap;
+  const p = s.unitP[id], res = u.type === 'wind' || u.type === 'pv';
+  const locked = scada.lockout.has(id);
+  const ctl = u.type === 'tie' ? '<p class="note">Der Austausch mit dem Nachbarnetz ergibt sich aus der Leistungsbilanz der Regelzone.</p>' : `
+    <h3>${res ? 'Einspeisemanagement' : 'Einsatz'}</h3>
+    <p class="sub">Betriebsart: <b>${st.mode === 'hand' ? 'Hand, Sollwert ' + fmt(st.setpoint) + ' MW' : 'Fahrplan'}</b></p>
+    <label for="sp-${id}">${res ? 'Begrenzung auf' : 'Sollwert'} (MW, ${fmt(u.pMin)} bis ${fmt(u.pMax)})</label>
+    <div class="inline"><input id="sp-${id}" type="number" min="${u.pMin}" max="${u.pMax}" step="50" placeholder="${Math.round(p)}" value="${st.mode === 'hand' ? Math.round(st.setpoint) : ''}">
+      <button class="btn primary" data-act="unit-hand" data-id="${id}" data-input="sp-${id}">Sollwert senden</button></div>
+    <button class="btn" data-act="unit-auto" data-id="${id}" ${st.mode === 'auto' ? 'disabled' : ''}>Zurück in Fahrplanbetrieb</button>`;
+  return `<h2>${esc(u.name)}</h2>
+    <p class="sub">${TYPE_NAME[u.type]}, Station ${esc(busById[u.bus].name)}</p>
+    <p>${locked ? '<span class="pill crit">Ausgefallen, Zuschaltung gesperrt</span>' : st.on ? '<span class="pill ok">Am Netz</span>' : '<span class="pill off">Vom Netz getrennt</span>'}</p>
+    <table class="kv">
+      <tr><th>Wirkleistung</th><td>${fmt(p)} MW</td><td></td></tr>
+      ${res ? `<tr><th>Dargebot</th><td>${fmt(s.avail[id])} MW</td><td>${p < s.avail[id] - 1 && st.on ? 'abgeregelt' : ''}</td></tr>` : ''}
+      <tr><th>Leistungsbereich</th><td>${fmt(u.pMin)} bis ${fmt(u.pMax)} MW</td><td></td></tr>
+    </table>
+    ${ctl}
+    ${u.type === 'tie' ? '' : `<h3>Netzschalter</h3><div class="field"><div><b>Generatorfeld</b><span class="sw ${st.on ? 'on' : 'offs'}">${st.on ? 'EIN' : 'AUS'}</span></div>
+      <button class="btn" data-act="unit-cb" data-id="${id}">${st.on ? 'Ausschalten' : 'Einschalten'}</button></div>`}`;
+}
+
+function sideOverview() {
+  const s = scada.snap, p = s.unitP, t = s.totals;
+  const row = (k, v) => `<tr><th>${k}</th><td>${fmt(v)} MW</td></tr>`;
+  return `<h2>Regelzone Mitte</h2>
+    <p class="sub">Ein Betriebsmittel im Netzbild anklicken: Leitung, Schalter, Station oder Einspeiser.</p>
+    <h3>Leistungsbilanz</h3>
+    <table class="kv">
+      ${row('Wind', p.G_NHF + p.G_WND)}${row('Photovoltaik', p.G_SDK + p.G_HGL)}
+      ${row('Thermisch', p.G_WTL + p.G_KWL)}${row('Pumpspeicher', p.G_ALP)}
+      ${row('Austausch (Import +)', p.TIE)}
+      <tr class="sum"><th>Netzlast</th><td>${fmt(t.load - Math.max(0, -p.G_ALP))} MW</td></tr>
+      ${row('Netzverluste', t.losses)}
+    </table>
+    <h3>Höchste Auslastungen</h3>
+    ${NET.branches.map(b => ({ b, r: s.branches[b.id] })).filter(x => x.r.inService).sort((a, b) => b.r.loading - a.r.loading).slice(0, 5)
+    .map(x => `<button class="row-link" data-act="pick" data-type="branch" data-id="${x.b.id}"><span>${esc(branchName(x.b))}</span><b class="${loadCls(x.r.loading)}">${fmt(x.r.loading)} %</b></button>`).join('')}`;
+}
+
+function renderSide() {
+  const sel = ui.sel;
+  const html = !sel ? sideOverview() : sel.type === 'branch' ? sideBranch(sel.id) : sel.type === 'bus' ? sideBus(sel.id) : sideUnit(sel.id);
+  setHtml($('side'), (sel ? '<button class="link back" data-act="pick-none">Zur Übersicht</button>' : '') + html);
+}
+
+// ---------- Reiter ----------
+function tabSecurity() {
+  const n1 = scada.n1, viol = n1.filter(isViolation);
+  const rows = n1.map(c => {
+    const v = isViolation(c);
+    const pick = c.kind === 'unit' ? 'unit' : 'branch';
+    return `<tr class="${v ? 'viol' : ''}">
+      <td><span class="chip ${v ? 'p2' : 'okc'}">${v ? 'Verletzung' : 'sicher'}</span></td>
+      <td><button class="link" data-act="pick" data-type="${pick}" data-id="${c.outage}">${esc(c.name)}</button></td>
+      <td>${c.kind === 'unit' ? 'Erzeugung' : c.kind === 'trafo' ? 'Transformator' : 'Leitung'}</td>
+      <td class="num"><b class="${loadCls(c.maxLoading)}">${fmt(c.maxLoading)} %</b></td>
+      <td>${c.worstBranch ? esc(branchName(branchById[c.worstBranch])) : ''}</td>
+      <td class="num">${c.lostLoad > 1 ? fmt(c.lostLoad) + ' MW' : '0'}</td>
+      <td class="num">${fmt(c.minV * 100, 1)} %</td>
+      <td>${c.split ? 'Netztrennung' : ''}${c.converged ? '' : ' Lastfluss nicht lösbar'}</td></tr>`;
+  }).join('');
+  return `<div class="pane-head"><h2>Netzsicherheitsrechnung</h2>
+      <p class="${viol.length ? 'note warn' : 'note okn'}">${viol.length
+    ? `(n-1)-Kriterium verletzt in ${viol.length} von ${n1.length} Ausfallvarianten. Abhilfe: Einspeisung verlagern (Reiter Erzeugung) oder Schaltzustand ändern.`
+    : `(n-1)-Kriterium erfüllt. ${n1.length} Ausfallvarianten gerechnet, keine führt zu Überlast oder Versorgungsausfall.`}</p></div>
+    <div class="scroll" data-scroll="sec"><table class="tbl"><thead><tr><th>Bewertung</th><th>Ausfall von</th><th>Art</th><th class="num">Höchste Auslastung</th><th>auf Zweig</th><th class="num">Lastausfall</th><th class="num">Min. Spannung</th><th>Bemerkung</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function tabForecast() {
+  const la = scada.lookahead;
+  const rows = la.map((h, i) => {
+    const cls = h.n1Loading > 100 || h.maxLoading > 100 || h.n1LostLoad > 1;
+    return `<tr class="${cls ? 'viol' : ''}"><td class="num">${i === 0 ? 'jetzt' : hhmm(h.t)}</td>
+      <td class="num">${fmt(h.load)}</td><td class="num">${fmt(h.wind)}</td><td class="num">${fmt(h.pv)}</td>
+      <td class="num">${fmt(h.thermal)}</td><td class="num">${fmt(h.storage)}</td><td class="num">${fmt(h.exchange)}</td>
+      <td class="num"><b class="${loadCls(h.maxLoading)}">${fmt(h.maxLoading)} %</b></td><td>${h.worstBranch || ''}</td>
+      <td class="num"><b class="${loadCls(h.n1Loading)}">${fmt(h.n1Loading)} %</b></td>
+      <td>${h.n1Outage ? `Ausfall ${h.n1Outage}, Überlast auf ${h.n1Branch}` : ''}</td></tr>`;
+  }).join('');
+  const crit = la.filter(h => h.n1Loading > 100 || h.maxLoading > 100);
+  return `<div class="pane-head"><h2>Vorschaurechnung für die nächsten 24 Stunden</h2>
+    <p class="${crit.length ? 'note warn' : 'note okn'}">${crit.length
+    ? `Engpass erwartet in ${crit.length} Stunde${crit.length > 1 ? 'n' : ''}, zuerst um ${hhmm(crit[0].t)} Uhr. Gerechnet mit Prognosewerten im aktuellen Schaltzustand.`
+    : 'Kein Engpass erwartet. Gerechnet mit Prognosewerten im aktuellen Schaltzustand.'}</p></div>
+    <div class="scroll" data-scroll="fc">
+      <div class="charts">
+        <figure><figcaption>Last und Einspeisung aus Wind und PV</figcaption><div id="ch-energy" class="chart"></div></figure>
+        <figure><figcaption>Höchste Zweigauslastung im Netz</figcaption><div id="ch-loading" class="chart"></div></figure>
+      </div>
+      <table class="tbl"><thead><tr><th class="num">Zeit</th><th class="num">Last MW</th><th class="num">Wind MW</th><th class="num">PV MW</th><th class="num">Thermisch MW</th><th class="num">Speicher MW</th><th class="num">Import MW</th><th class="num">Auslastung</th><th>Zweig</th><th class="num">nach (n-1)</th><th>kritische Variante</th></tr></thead><tbody>${rows}</tbody></table>
+    </div>`;
+}
+
+function drawCharts() {
+  const la = scada.lookahead;
+  const key = la[0].t + ':' + la.map(h => Math.round(h.n1Loading)).join(',') + ':' + $('tab-body').clientWidth;
+  const a = $('ch-energy'), b = $('ch-loading');
+  if (!a || !b || (ui.chartKey === key && a.firstChild)) return;
+  ui.chartKey = key;
+  const css = getComputedStyle(document.documentElement);
+  const c = n => css.getPropertyValue(n).trim();
+  const labels = la.map(h => hhmm(h.t));
+  lineChart(a, { title: 'Last und Einspeisung', labels, unit: 'MW', series: [
+    { name: 'Netzlast', color: c('--s1'), values: la.map(h => h.load) },
+    { name: 'Wind', color: c('--s2'), values: la.map(h => h.wind) },
+    { name: 'PV', color: c('--s3'), values: la.map(h => h.pv) }] });
+  lineChart(b, { title: 'Höchste Zweigauslastung', labels, unit: '%', yMax: 120, threshold: { value: 100, label: 'Grenze 100 %' }, series: [
+    { name: 'Grundfall', color: c('--s1'), values: la.map(h => h.maxLoading) },
+    { name: 'nach (n-1)', color: c('--s2'), values: la.map(h => h.n1Loading) }] });
+}
+
+function tabGeneration() {
+  const s = scada.snap;
+  const rows = NET.units.filter(u => u.type !== 'tie').map(u => {
+    const st = s.topo.unit[u.id], p = s.unitP[u.id];
+    const res = u.type === 'wind' || u.type === 'pv';
+    return `<tr>
+      <td><button class="link" data-act="pick" data-type="unit" data-id="${u.id}">${esc(u.name)}</button></td>
+      <td>${esc(busById[u.bus].name)}</td>
+      <td><span class="sw ${st.on ? 'on' : 'offs'}">${st.on ? 'EIN' : 'AUS'}</span></td>
+      <td class="num"><b>${fmt(p)}</b></td>
+      <td class="num">${res ? fmt(s.avail[u.id]) : fmt(u.pMax)}</td>
+      <td>${st.mode === 'hand' ? `<span class="chip p3">Hand ${fmt(st.setpoint)} MW</span>` : 'Fahrplan'}</td>
+      <td><div class="inline"><input id="gsp-${u.id}" type="number" aria-label="Sollwert ${esc(u.name)} in MW" min="${u.pMin}" max="${u.pMax}" step="50" placeholder="${Math.round(p)}" value="${st.mode === 'hand' ? Math.round(st.setpoint) : ''}">
+        <button class="btn small primary" data-act="unit-hand" data-id="${u.id}" data-input="gsp-${u.id}">Senden</button>
+        <button class="btn small" data-act="unit-auto" data-id="${u.id}" ${st.mode === 'auto' ? 'disabled' : ''}>Fahrplan</button></div></td></tr>`;
+  }).join('');
+  return `<div class="pane-head"><h2>Erzeugung und Redispatch</h2>
+    <p class="note">Im Fahrplanbetrieb decken die steuerbaren Einheiten die Residuallast nach Einsatzreihenfolge. Ein Handsollwert begrenzt Wind und PV oder legt die Leistung eines Kraftwerks fest; die übrigen Fahrplaneinheiten gleichen aus.</p></div>
+    <div class="scroll" data-scroll="gen"><table class="tbl"><thead><tr><th>Einheit</th><th>Station</th><th>Netzschalter</th><th class="num">Ist MW</th><th class="num">Verfügbar MW</th><th>Betriebsart</th><th>Sollwert MW</th></tr></thead><tbody>${rows}</tbody></table>
+    <p class="note">Austausch über die Kuppelstelle Ostmark: <b>${fmt(Math.abs(s.unitP.TIE))} MW ${s.unitP.TIE >= 0 ? 'Import' : 'Export'}</b></p></div>`;
+}
+
+function tabLogs() {
+  const cats = ['alle', 'Alarm', 'Schaltung', 'Befehl', 'Quittierung', 'System'];
+  const ev = scada.events.filter(e => ui.logFilter === 'alle' || e.cat === ui.logFilter).slice(0, 200);
+  const sw = scada.switchLog.slice(0, 100);
+  return `<div class="logs">
+    <section><h2>Schaltprotokoll</h2>
+      <div class="scroll" data-scroll="sw">${sw.length ? `<table class="tbl"><thead><tr><th>Zeit</th><th>Bediener</th><th>Handlung</th><th>Ergebnis</th></tr></thead><tbody>
+      ${sw.map(e => `<tr><td class="num">${fmtT(e.t)}</td><td>${esc(e.who)}</td><td>${esc(e.text)}${e.note ? `<div class="muted">${esc(e.note)}</div>` : ''}</td><td>${e.ok ? 'ausgeführt' : '<b class="crit">abgewiesen</b>'}</td></tr>`).join('')}
+      </tbody></table>` : '<p class="empty">Noch keine Schalthandlungen.</p>'}</div></section>
+    <section><h2>Ereignisprotokoll</h2>
+      <div class="filters">${cats.map(c => `<button class="seg" data-act="log-filter" data-v="${c}" aria-pressed="${ui.logFilter === c}">${c === 'alle' ? 'Alle' : c}</button>`).join('')}</div>
+      <div class="scroll" data-scroll="ev"><table class="tbl"><thead><tr><th>Zeit</th><th>Art</th><th>Meldung</th></tr></thead><tbody>
+      ${ev.map(e => `<tr><td class="num">${fmtT(e.t)}</td><td>${e.cat}</td><td>${esc(e.text)}</td></tr>`).join('')}
+      </tbody></table></div></section></div>`;
+}
+
+function tabTrainer() {
+  const lines = NET.branches.filter(b => b.kind === 'line').map(b => `<option value="${b.id}">${esc(branchName(b))}</option>`).join('');
+  const units = NET.units.filter(u => u.type !== 'tie').map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('');
+  return `<div class="pane-head"><h2>Trainer: Störungen einspielen</h2>
+    <p class="note">Alle Prozessdaten stammen aus dem eingebauten Simulator. Hier lassen sich Störungen auslösen, um Alarmierung, Schaltprüfung und Netzsicherheitsrechnung zu erproben.</p></div>
+    <div class="scroll trainer" data-scroll="tr">
+      <section><h3>Leitungsfehler</h3><p>Distanzschutz löst aus, beide Leistungsschalter öffnen.</p>
+        <div class="inline"><select id="tr-line" aria-label="Leitung"><option value="">Zufällige Leitung</option>${lines}</select>
+        <button class="btn" data-act="tr-line">Fehler auslösen</button></div></section>
+      <section><h3>Kraftwerksausfall</h3><p>Die Einheit trennt sich vom Netz, die Frequenz bricht kurz ein.</p>
+        <div class="inline"><select id="tr-unit" aria-label="Einheit">${units}</select>
+        <button class="btn" data-act="tr-unit">Ausfall auslösen</button></div></section>
+      <section><h3>Sturmfront</h3><p>Vier Stunden sehr hohe Windeinspeisung im Norden. Typischer Auslöser für Nord-Süd-Engpässe.</p>
+        <button class="btn" data-act="tr-storm">Sturmfront starten</button></section>
+      <section><h3>Zufällige Störungen</h3><p>Gelegentliche Leitungsfehler während die Simulation läuft.</p>
+        <label class="check"><input type="checkbox" id="tr-random" data-act="tr-random" ${scada.process.randomFaults ? 'checked' : ''}> Zufällige Leitungsfehler zulassen</label></section>
+    </div>`;
+}
+
+function renderTab() {
+  const svgPane = $('pane-netz'), body = $('tab-body');
+  svgPane.hidden = ui.tab !== 'netz';
+  body.hidden = ui.tab === 'netz';
+  document.querySelectorAll('[data-act="tab"]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.v === ui.tab)));
+  if (ui.tab === 'netz') return;
+  const html = ui.tab === 'sicherheit' ? tabSecurity() : ui.tab === 'prognose' ? tabForecast()
+    : ui.tab === 'erzeugung' ? tabGeneration() : ui.tab === 'protokolle' ? tabLogs() : tabTrainer();
+  if (ui.tab === 'prognose') {
+    // Diagramme nicht bei jedem Zyklus neu aufbauen
+    const stamp = scada.lookahead[0].t + ':' + scada.lookahead.map(h => Math.round(h.n1Loading) + '/' + Math.round(h.maxLoading)).join(',');
+    if (body._stamp !== stamp || body._tab !== 'prognose') { body._html = null; setHtml(body, html); body._stamp = stamp; ui.chartKey = ''; }
+    drawCharts();
+  } else {
+    setHtml(body, html);
+  }
+  body._tab = ui.tab;
+}
+
+// ---------- Schaltdialog ----------
+function renderDialog() {
+  const sel = scada.selection, dlg = $('dialog');
+  if (!sel) { dlg.hidden = true; dlg._html = null; return; }
+  const c = sel.check, blocked = c.blocked.length > 0;
+  const a = c.after;
+  dlg.hidden = false;
+  setHtml(dlg, `<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+    <p class="eyebrow">Schalthandlung, Schritt 2 von 2: prüfen und ausführen</p>
+    <h2 id="dlg-title">${esc(describeAction(sel.action))}</h2>
+    ${blocked ? `<div class="box crit"><b>Verriegelt</b><ul>${c.blocked.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+    ${c.warnings.length ? `<div class="box warn"><b>Warnung aus der Schaltprüfung</b><ul>${c.warnings.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+    ${!blocked && !c.warnings.length ? '<div class="box okb"><b>Schaltprüfung ohne Befund</b></div>' : ''}
+    <table class="kv"><tr><th>Höchste Auslastung vorher</th><td>${fmt(a.before)} %</td></tr>
+      <tr><th>Höchste Auslastung nachher</th><td><b class="${loadCls(a.maxLoading)}">${fmt(a.maxLoading)} %</b>${a.worstBranch ? ' auf ' + esc(branchName(branchById[a.worstBranch])) : ''}</td></tr></table>
+    ${!blocked && c.warnings.length ? '<label class="check"><input type="checkbox" id="dlg-override"> Warnung gelesen, Schaltung trotzdem ausführen</label>' : ''}
+    <div class="dlg-foot"><span class="muted">Anwahl läuft ab in ${Math.max(0, Math.ceil(sel.remaining))} s</span>
+      <button class="btn" data-act="op-cancel">Abbrechen</button>
+      <button class="btn primary" data-act="op-exec" ${blocked ? 'disabled' : ''}>Schaltung ausführen</button></div></div>`);
+}
+
+function renderAll(force = false) {
+  renderHeader();
+  diagram.update(scada.snap, ui.sel, scada.lockout);
+  renderDialog();
+  if (ui.pointerDown && !force) return; // Klicks nicht durch Neuaufbau verlieren
+  renderTab();
+  renderSide();
+  renderAlarms();
+}
+
+// ---------- Bedienung ----------
+function pick(sel) {
+  if (sel && sel.type === 'cb') {
+    ui.sel = { type: 'branch', id: sel.id };
+    scada.select({ kind: 'cb', branch: sel.id, end: sel.end, close: !scada.snap.topo.cb[sel.id][sel.end] });
+  } else {
+    ui.sel = sel ? { type: sel.type, id: sel.id } : null;
+  }
+  renderAll(true);
+}
+
+const diagram = new Diagram($('netzbild'), pick);
+
+document.addEventListener('pointerdown', () => { ui.pointerDown = true; });
+document.addEventListener('pointerup', () => { setTimeout(() => { ui.pointerDown = false; }, 0); });
+document.addEventListener('pointercancel', () => { ui.pointerDown = false; });
+
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-act]');
+  if (!t || t.disabled || t.type === 'checkbox') return;
+  const d = t.dataset;
+  switch (d.act) {
+    case 'tab': ui.tab = d.v; break;
+    case 'speed': scada.speed = Number(d.v); break;
+    case 'pick': ui.sel = { type: d.type, id: d.id }; if (window.innerWidth > 900) { /* Auswahl bleibt im Reiter sichtbar */ } break;
+    case 'pick-none': ui.sel = null; break;
+    case 'pick-ref': {
+      const id = d.id;
+      ui.sel = branchById[id] ? { type: 'branch', id } : busById[id] ? { type: 'bus', id } : unitById[id] ? { type: 'unit', id } : null;
+      ui.tab = 'netz';
+      break;
+    }
+    case 'cb': scada.select({ kind: 'cb', branch: d.id, end: d.end, close: !scada.snap.topo.cb[d.id][d.end] }); break;
+    case 'unit-cb': scada.select({ kind: 'unit', id: d.id, on: !scada.snap.topo.unit[d.id].on }); break;
+    case 'op-cancel': scada.cancel(); break;
+    case 'op-exec': {
+      const ov = $('dlg-override');
+      const what = describeAction(scada.selection.action);
+      const r = scada.operate(!!(ov && ov.checked));
+      if (r.ok) toast('Ausgeführt: ' + what, 'ok'); else toast(r.error, 'crit');
+      break;
+    }
+    case 'ack': scada.ack(d.key); break;
+    case 'ack-all': scada.ackAll(); break;
+    case 'unit-hand': {
+      const v = parseFloat($(d.input).value);
+      const r = scada.setUnit(d.id, 'hand', v);
+      if (r.ok) toast(`Sollwert gesendet: ${unitById[d.id].name}, ${fmt(v)} MW`, 'ok'); else toast(r.error, 'crit');
+      break;
+    }
+    case 'unit-auto': scada.setUnit(d.id, 'auto'); toast(`${unitById[d.id].name} läuft wieder im Fahrplanbetrieb`, 'ok'); break;
+    case 'log-filter': ui.logFilter = d.v; break;
+    case 'tr-line': {
+      const id = scada.trainerLineFault($('tr-line').value || null);
+      toast(id ? 'Leitungsfehler eingespielt: ' + branchName(branchById[id]) : 'Diese Leitung ist bereits außer Betrieb.', id ? 'info' : 'crit');
+      break;
+    }
+    case 'tr-unit': {
+      const id = $('tr-unit').value;
+      toast(scada.trainerUnitTrip(id) ? 'Ausfall eingespielt: ' + unitById[id].name : 'Diese Einheit ist bereits vom Netz.', 'info');
+      break;
+    }
+    case 'tr-storm': scada.trainerStorm(); toast('Sturmfront gestartet. Die Vorschaurechnung berücksichtigt die Warnung.', 'info'); break;
+    default: return;
+  }
+  renderAll(true);
+});
+
+document.addEventListener('change', e => {
+  if (e.target.id === 'tr-random') scada.process.randomFaults = e.target.checked;
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && scada.selection) { scada.cancel(); renderAll(true); }
+});
+window.addEventListener('resize', () => { ui.chartKey = ''; if (ui.tab === 'prognose') drawCharts(); });
+
+renderAll(true);
+setInterval(() => {
+  scada.tick(1);
+  if (ui.toast && --ui.toast.ttl <= 0) ui.toast = null;
+  renderToast();
+  renderAll();
+}, 1000);
+
+window.__scada = scada; // für Diagnose in der Browserkonsole

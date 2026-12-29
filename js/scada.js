@@ -1,0 +1,230 @@
+// Leitsystemkern: verbindet Prozessanbindung, Alarmverarbeitung, Schaltfolge mit
+// Anwahl/Ausführung, Netzsicherheitsrechnung, Vorschaurechnung und Protokolle.
+
+import { NET, branchById, busById, unitById, branchName } from './network.js';
+import { GridProcess } from './process.js';
+import { AlarmEngine } from './alarms.js';
+import { checkSwitching, describeAction } from './switching.js';
+import { contingencyAnalysis, isViolation } from './security.js';
+import { lookAhead } from './forecast.js';
+
+export const SELECT_TIMEOUT_S = 30;
+export const LIMITS = {
+  loadWarn: 90, loadAlarm: 100,
+  vLowWarn: 1.0, vLowAlarm: 0.95, vHighWarn: 1.09, vHighAlarm: 1.105,
+  fWarn: 0.1, fAlarm: 0.2,
+};
+
+export class Scada {
+  constructor({ operator = 'Schaltingenieur 1' } = {}) {
+    this.net = NET;
+    this.operator = operator;
+    this.process = new GridProcess(NET);
+    this.events = [];       // Ereignisprotokoll, neueste zuerst
+    this.switchLog = [];    // Schaltprotokoll, neueste zuerst
+    this.lockout = new Set();
+    this.speed = 1;         // Simulationsminuten je Echtzeitsekunde
+    this.selection = null;
+    this.lookaheadDirty = true;
+    this.lookaheadAge = 99;
+    this.lookaheadHour = -1;
+    this.alarms = new AlarmEngine(e => this.log(e.type === 'quittiert' ? 'Quittierung' : 'Alarm',
+      `${e.type === 'kommt' ? 'KOMMT' : e.type === 'geht' ? 'GEHT' : 'QUITTIERT'}  ${e.station ? e.station + ': ' : ''}${e.text}`, e.prio));
+    this.log('System', 'Leitsystem gestartet. Prozessanbindung: Simulator.', 3);
+    this.refresh();
+  }
+
+  log(cat, text, prio = 3) {
+    this.events.unshift({ t: this.process.tMin, cat, text, prio });
+    if (this.events.length > 400) this.events.length = 400;
+  }
+
+  tick(realDt = 1) {
+    if (this.selection) {
+      this.selection.remaining -= realDt;
+      if (this.selection.remaining <= 0) {
+        this.log('Schaltung', `Anwahl abgelaufen: ${describeAction(this.selection.action)}`);
+        this.selection = null;
+      }
+    }
+    this.process.step(this.speed * realDt, realDt);
+    this.lookaheadAge += realDt;
+    this.refresh();
+  }
+
+  // Meldungen verarbeiten, Grenzwerte prüfen, Folgerechnungen aktualisieren
+  refresh() {
+    const p = this.process;
+    for (const e of p.drainEvents()) {
+      if (e.kind === 'trip-branch') {
+        this.lockout.add(e.id);
+        const br = branchById[e.id];
+        this.alarms.raise({ key: 'trip:' + e.id, prio: 1, station: busById[br.from].name, text: e.text, ref: e.id }, e.t);
+        this.switchLog.unshift({ t: e.t, who: 'Schutz', text: `AUS (Schutz): ${branchName(br)}`, ok: true });
+        this.lookaheadDirty = true;
+      } else if (e.kind === 'trip-unit') {
+        this.lockout.add(e.id);
+        const u = unitById[e.id];
+        this.alarms.raise({ key: 'trip:' + e.id, prio: 1, station: busById[u.bus].name, text: e.text, ref: e.id }, e.t);
+        this.lookaheadDirty = true;
+      } else {
+        this.alarms.raise({ key: 'info:' + e.id + ':' + e.t, prio: 3, station: '', text: e.text }, e.t);
+        this.lookaheadDirty = true;
+      }
+    }
+    this.snap = p.measurements();
+    this.n1 = contingencyAnalysis(NET, p.topo, p.inputs, p.result);
+    this.alarms.update(this.conditions(), p.tMin);
+
+    const hour = Math.floor(p.tMin / 60);
+    if ((this.lookaheadDirty && this.lookaheadAge >= 2) || hour !== this.lookaheadHour || !this.lookahead) {
+      this.lookahead = lookAhead(NET, p.topo, p.tMin, (t, fc) => p.inputsFor(t, fc));
+      this.lookaheadDirty = false;
+      this.lookaheadAge = 0;
+      this.lookaheadHour = hour;
+    }
+  }
+
+  conditions() {
+    const s = this.snap, L = LIMITS, out = [];
+    const on = (key, limit, value, hyst, above = true) =>
+      above ? value >= (this.alarms.isActive(key) ? limit - hyst : limit)
+        : value <= (this.alarms.isActive(key) ? limit + hyst : limit);
+
+    if (!s.converged) out.push({ key: 'lf', prio: 1, station: 'Netz', text: 'Lastfluss nicht lösbar, Spannungsstabilität gefährdet' });
+    for (const br of NET.branches) {
+      const r = s.branches[br.id];
+      if (!r.inService) continue;
+      const st = busById[br.from].name;
+      if (on('ovl:' + br.id, L.loadAlarm, r.loading, 2)) {
+        out.push({ key: 'ovl:' + br.id, prio: 1, station: st, ref: br.id, text: `Überlast ${branchName(br)}: ${r.loading.toFixed(0)} % (Schutzauslösung droht ab 110 %)` });
+      } else if (on('hi:' + br.id, L.loadWarn, r.loading, 2)) {
+        out.push({ key: 'hi:' + br.id, prio: 2, station: st, ref: br.id, text: `Hohe Auslastung ${branchName(br)}: ${r.loading.toFixed(0)} %` });
+      }
+    }
+    for (const b of NET.buses) {
+      const r = s.buses[b.id];
+      if (!r.energized) {
+        out.push({ key: 'dead:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Station spannungslos, ${s.load[b.id].toFixed(0)} MW Last unversorgt` });
+        continue;
+      }
+      const kv = (r.v * b.vn).toFixed(0);
+      if (on('ull:' + b.id, L.vLowAlarm, r.v, 0.005, false)) out.push({ key: 'ull:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Unterspannung ${kv} kV` });
+      else if (on('ul:' + b.id, L.vLowWarn, r.v, 0.005, false)) out.push({ key: 'ul:' + b.id, prio: 2, station: b.name, ref: b.id, text: `Spannung niedrig ${kv} kV` });
+      if (on('uhh:' + b.id, L.vHighAlarm, r.v, 0.005)) out.push({ key: 'uhh:' + b.id, prio: 1, station: b.name, ref: b.id, text: `Überspannung ${kv} kV` });
+      else if (on('uh:' + b.id, L.vHighWarn, r.v, 0.005)) out.push({ key: 'uh:' + b.id, prio: 2, station: b.name, ref: b.id, text: `Spannung hoch ${kv} kV` });
+    }
+    const df = Math.abs(s.freq - 50);
+    if (on('ff', L.fAlarm, df, 0.02)) out.push({ key: 'ff', prio: 1, station: 'Netz', text: `Frequenzabweichung ${s.freq.toFixed(3)} Hz` });
+    else if (on('f', L.fWarn, df, 0.02)) out.push({ key: 'f', prio: 2, station: 'Netz', text: `Frequenz außerhalb Normalband: ${s.freq.toFixed(3)} Hz` });
+
+    const viol = this.n1.filter(isViolation);
+    if (viol.length) {
+      const w = viol[0];
+      const what = w.lostLoad > 1 ? `${w.lostLoad.toFixed(0)} MW Versorgungsausfall`
+        : `${branchName(branchById[w.worstBranch])} ${w.maxLoading.toFixed(0)} %`;
+      out.push({ key: 'n1', prio: 2, station: 'Netz', text: `(n-1)-Sicherheit verletzt in ${viol.length} Ausfallvariante${viol.length > 1 ? 'n' : ''}. Kritisch: Ausfall ${w.name} führt zu ${what}` });
+    }
+    return out;
+  }
+
+  // ---- Alarme ----
+  ack(key) {
+    const a = this.alarms.alarms.get(key);
+    if (!a) return;
+    if (this.alarms.ack(key, this.process.tMin) && key.startsWith('trip:')) this.lockout.delete(key.slice(5));
+  }
+
+  ackAll() {
+    for (const a of this.alarms.list()) this.ack(a.key);
+  }
+
+  // ---- Schalten: Anwahl, Prüfung, Ausführung ----
+  check(action) {
+    const p = this.process;
+    return checkSwitching(NET, p.topo, p.inputs, p.result, action, { lockout: this.lockout });
+  }
+
+  select(action) {
+    const check = this.check(action);
+    this.selection = { action, check, remaining: SELECT_TIMEOUT_S };
+    this.log('Schaltung', `Anwahl: ${describeAction(action)}`);
+    return this.selection;
+  }
+
+  cancel() {
+    if (!this.selection) return;
+    this.log('Schaltung', `Anwahl abgebrochen: ${describeAction(this.selection.action)}`);
+    this.selection = null;
+  }
+
+  // override = true: Warnungen wurden vom Bediener ausdrücklich bestätigt
+  operate(override = false) {
+    const sel = this.selection;
+    if (!sel) return { ok: false, error: 'Keine Anwahl aktiv.' };
+    const check = this.check(sel.action); // unmittelbar vor der Ausführung erneut prüfen
+    const text = describeAction(sel.action);
+    if (check.blocked.length) {
+      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: false, note: 'Verriegelt: ' + check.blocked[0] });
+      this.log('Schaltung', `Verriegelt: ${text}`, 2);
+      sel.check = check;
+      return { ok: false, error: check.blocked[0] };
+    }
+    if (check.warnings.length && !override) {
+      sel.check = check;
+      return { ok: false, error: 'Warnungen müssen bestätigt werden.' };
+    }
+    const a = sel.action;
+    const cmd = a.kind === 'cb' ? { type: 'cb', branch: a.branch, end: a.end, close: a.close } : { type: 'unit-cb', id: a.id, on: a.on };
+    const res = this.process.command(cmd);
+    this.selection = null;
+    if (!res.ok) {
+      this.log('Schaltung', `Befehl abgelehnt: ${text} (${res.error})`, 2);
+      return res;
+    }
+    const note = check.warnings.length ? 'Mit Bestätigung trotz Warnung: ' + check.warnings.join(' ') : '';
+    this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note });
+    this.log('Schaltung', `Ausgeführt: ${text}`);
+    this.lookaheadDirty = true;
+    this.refresh();
+    return { ok: true };
+  }
+
+  // ---- Erzeugung: Betriebsart und Sollwert ----
+  setUnit(id, mode, setpoint) {
+    const u = unitById[id];
+    if (mode === 'hand') {
+      if (!isFinite(setpoint)) return { ok: false, error: 'Bitte zuerst einen Sollwert in MW eintragen.' };
+      const lo = u.pMin, hi = u.pMax;
+      if (setpoint < lo || setpoint > hi) return { ok: false, error: `Sollwert außerhalb ${lo} bis ${hi} MW.` };
+    }
+    const res = this.process.command({ type: 'unit-set', id, mode, setpoint });
+    if (res.ok) {
+      const text = mode === 'hand' ? `Sollwert ${u.name}: ${setpoint.toFixed(0)} MW (Handbetrieb)` : `${u.name}: zurück in Fahrplanbetrieb`;
+      this.switchLog.unshift({ t: this.process.tMin, who: this.operator, text, ok: true, note: '' });
+      this.log('Befehl', text);
+      this.lookaheadDirty = true;
+      this.refresh();
+    }
+    return res;
+  }
+
+  // ---- Trainer: Störungen einspielen ----
+  trainerLineFault(id) {
+    const p = this.process;
+    const done = id ? (p.tripBranch(id, 'Distanzschutz, Leiter-Erde-Fehler') ? id : null) : p.randomFault();
+    if (done) { p.recompute(); this.refresh(); }
+    return done;
+  }
+
+  trainerUnitTrip(id) {
+    const ok = this.process.tripUnit(id);
+    if (ok) { this.process.recompute(); this.refresh(); }
+    return ok;
+  }
+
+  trainerStorm() {
+    this.process.stormFront(4);
+    this.refresh();
+  }
+}
